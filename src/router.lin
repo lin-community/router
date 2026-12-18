@@ -1,0 +1,916 @@
+//! Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
+
+import std.http
+import std.net
+
+/// Route handler function receiving a `Context` and returning an `http.Response`.
+pub type Handler = (Context) -> http.Response
+
+/// Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
+pub type Middleware = (Context, Handler) -> http.Response
+
+const SEG_WILDCARD: I64 = 1
+const SEG_PARAM: I64 = 2
+const SEG_STATIC: I64 = 3
+
+struct PatSeg {
+	kind: I64
+	text: String
+}
+
+struct Route {
+	method: String
+	pattern: String
+	segs: List[PatSeg]
+	middlewares: List[Middleware]
+	handler: Handler
+}
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun IndexOfByte(s: String, target: U8) -> I64 {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun TrimAsciiSpace(s: String) -> String {
+	var a = 0
+	var b = s.Len()
+	for a < b {
+		let c = s.ByteAt(a)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			a += 1
+		} else {
+			break
+		}
+	}
+	for b > a {
+		let c = s.ByteAt(b - 1)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			b -= 1
+		} else {
+			break
+		}
+	}
+	s.Slice(a, b)
+}
+
+fun AsciiUpper(s: String) -> String {
+	var hasLower = false
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c >= b'a' && c <= b'z' {
+			hasLower = true
+			break
+		}
+		i += 1
+	}
+	if !hasLower { return s }
+	let sb = StringBuilder.New()
+	var j = 0
+	for j < s.Len() {
+		let c = s.ByteAt(j)
+		if c >= b'a' && c <= b'z' {
+			sb.AppendByte(c - 32)
+		} else {
+			sb.AppendByte(c)
+		}
+		j += 1
+	}
+	sb.Build()
+}
+
+fun AsciiEqualFold(a: String, b: String) -> Bool {
+	let n = a.Len()
+	if b.Len() != n { return false }
+	var i = 0
+	for i < n {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca += 32
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb += 32
+		}
+		if ca != cb { return false }
+		i += 1
+	}
+	true
+}
+
+fun NormalizeMethod(method: String) -> String {
+	let m = AsciiUpper(TrimAsciiSpace(method))
+	if m == "ANY" { return "*" }
+	m
+}
+
+fun PathUnescapeLossy(s: String) -> String {
+	if IndexOfByte(s, b'%') < 0 { return s }
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'%' && i + 2 < s.Len() {
+			let hi = HexVal(s.ByteAt(i + 1))
+			let lo = HexVal(s.ByteAt(i + 2))
+			if hi >= 0 && lo >= 0 {
+				sb.AppendByte((hi << 4 | lo) as U8)
+				i += 3
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun QueryUnescapeLossy(s: String) -> String {
+	if IndexOfByte(s, b'%') < 0 && IndexOfByte(s, b'+') < 0 { return s }
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'+' {
+			sb.AppendByte(b' ')
+			i += 1
+		} else if b == b'%' && i + 2 < s.Len() {
+			let hi = HexVal(s.ByteAt(i + 1))
+			let lo = HexVal(s.ByteAt(i + 2))
+			if hi >= 0 && lo >= 0 {
+				sb.AppendByte((hi << 4 | lo) as U8)
+				i += 3
+			} else {
+				sb.AppendByte(b)
+				i += 1
+			}
+		} else {
+			sb.AppendByte(b)
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
+	var target = rawTarget
+	let hashIdx = IndexOfByte(target, b'#')
+	if hashIdx >= 0 {
+		target = target.Slice(0, hashIdx)
+	}
+	let qIdx = IndexOfByte(target, b'?')
+	if qIdx < 0 { return .(target, "") }
+	.(target.Slice(0, qIdx), target.Slice(qIdx + 1, target.Len()))
+}
+
+/// Normalizes a URL path by ensuring a leading `'/'`, collapsing repeated slashes, resolving `.` and `..` segments, and trimming trailing slashes (except root `"/"`).
+pub fun CleanPath(rawPath: String) -> String {
+	let stack: List[String] = []
+	var i = 0
+	let n = rawPath.Len()
+	for i < n {
+		for i < n && rawPath.ByteAt(i) == b'/' {
+			i += 1
+		}
+		if i >= n { break }
+		var j = i
+		for j < n && rawPath.ByteAt(j) != b'/' {
+			j += 1
+		}
+		let seg = rawPath.Slice(i, j)
+		if seg == "." {
+		} else if seg == ".." {
+			// Ignore current-segment marker
+			if stack.Len() > 0 {
+				_ = stack.Pop()
+			}
+		} else {
+			stack.Push(seg)
+		}
+		i = j
+	}
+	if stack.Len() == 0 { return "/" }
+	let sb = StringBuilder.New()
+	for seg in stack {
+		sb.AppendByte(b'/')
+		sb.Append(seg)
+	}
+	sb.Build()
+}
+
+fun SplitSegments(normPath: String) -> List[String] {
+	let out: List[String] = []
+	var i = 0
+	let n = normPath.Len()
+	for i < n {
+		for i < n && normPath.ByteAt(i) == b'/' {
+			i += 1
+		}
+		if i >= n { break }
+		var j = i
+		for j < n && normPath.ByteAt(j) != b'/' {
+			j += 1
+		}
+		out.Push(normPath.Slice(i, j))
+		i = j
+	}
+	out
+}
+
+fun JoinPattern(prefix: String, pattern: String) -> String {
+	let np = CleanPath(prefix)
+	let ns = CleanPath(pattern)
+	if np == "/" { return ns }
+	if ns == "/" { return np }
+	np + ns
+}
+
+fun ParsePattern(normPattern: String) -> List[PatSeg] {
+	let rawSegs = SplitSegments(normPattern)
+	let segs: List[PatSeg] = []
+	for s in rawSegs {
+		if s.StartsWith("*") {
+			let name = if s.Len() > 1 { s.Slice(1, s.Len()) } else { "*" }
+			segs.Push(PatSeg{ kind: SEG_WILDCARD; text: name })
+			break
+		} else if s.StartsWith(":") {
+			let name = s.Slice(1, s.Len())
+			segs.Push(PatSeg{ kind: SEG_PARAM; text: name })
+		} else {
+			segs.Push(PatSeg{ kind: SEG_STATIC; text: PathUnescapeLossy(s) })
+		}
+	}
+	segs
+}
+
+fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, String] {
+	let pLen = patSegs.Len()
+	let rLen = reqSegs.Len()
+	if pLen == 0 {
+		if rLen == 0 {
+			let empty: Map[String, String] = [:]
+			return .Some(empty)
+		}
+		return .None
+	}
+
+	let hasWild = patSegs[pLen - 1].kind == SEG_WILDCARD
+	if hasWild {
+		let wIdx = pLen - 1
+		if rLen < wIdx { return .None }
+		let params: Map[String, String] = [:]
+		var i = 0
+		for i < wIdx {
+			let ps = patSegs[i]
+			let val = PathUnescapeLossy(reqSegs[i])
+			if ps.kind == SEG_STATIC {
+				if ps.text != val { return .None }
+			} else if ps.kind == SEG_PARAM {
+				if ps.text != "" {
+					params.Set(ps.text, val)
+				}
+			}
+			i += 1
+		}
+		let sb = StringBuilder.New()
+		var k = wIdx
+		for k < rLen {
+			if k > wIdx {
+				sb.AppendByte(b'/')
+			}
+			sb.Append(PathUnescapeLossy(reqSegs[k]))
+			k += 1
+		}
+		let wildName = patSegs[wIdx].text
+		if wildName != "" {
+			params.Set(wildName, sb.Build())
+		}
+		return .Some(params)
+	}
+
+	if pLen != rLen { return .None }
+	let params: Map[String, String] = [:]
+	var i = 0
+	for i < pLen {
+		let ps = patSegs[i]
+		let val = PathUnescapeLossy(reqSegs[i])
+		if ps.kind == SEG_STATIC {
+			if ps.text != val { return .None }
+		} else if ps.kind == SEG_PARAM {
+			if ps.text != "" {
+				params.Set(ps.text, val)
+			}
+		}
+		i += 1
+	}
+	.Some(params)
+}
+
+fun EffectiveSegKind(segs: List[PatSeg], idx: I64) -> I64 {
+	if idx < segs.Len() { return segs[idx].kind }
+	SEG_WILDCARD
+}
+
+fun EndsWithWildcard(segs: List[PatSeg]) -> Bool {
+	let n = segs.Len()
+	n > 0 && segs[n - 1].kind == SEG_WILDCARD
+}
+
+fun CompareSpecificity(a: List[PatSeg], b: List[PatSeg], rLen: I64) -> I64 {
+	var i = 0
+	for i < rLen {
+		let ka = EffectiveSegKind(a, i)
+		let kb = EffectiveSegKind(b, i)
+		if ka != kb { return ka - kb }
+		i += 1
+	}
+	let wa = EndsWithWildcard(a)
+	let wb = EndsWithWildcard(b)
+	if !wa && wb { return 1 }
+	if wa && !wb { return -1 }
+	0
+}
+
+fun MethodMatchRank(routeMethod: String, reqMethod: String) -> I64 {
+	if routeMethod == reqMethod { return 3 }
+	if reqMethod == "HEAD" && routeMethod == "GET" { return 2 }
+	if routeMethod == "*" { return 1 }
+	0
+}
+
+fun LookupHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
+	if let .Some(v) = hdrs.Get(name) {
+		return .Some(v)
+	}
+	for k, v in hdrs {
+		if AsciiEqualFold(k, name) { return .Some(v) }
+	}
+	.None
+}
+
+fun HasHeaderCI(hdrs: Map[String, String], name: String) -> Bool {
+	match LookupHeaderCI(hdrs, name) {
+		.Some(_) => true
+		.None => false
+	}
+}
+
+fun SetHeaderCI(hdrs: Map[String, String], name: String, val: String) {
+	let toRemove: List[String] = []
+	for k, _ in hdrs {
+		if k != name && AsciiEqualFold(k, name) {
+			toRemove.Push(k)
+		}
+	}
+	for k in toRemove {
+		_ = hdrs.Delete(k)
+	}
+	hdrs.Set(name, val)
+}
+
+fun LookupQueryFirst(rawQuery: String, key: String) -> ?String {
+	let q = if rawQuery.StartsWith("?") { rawQuery.Slice(1, rawQuery.Len()) } else { rawQuery }
+	if q.Len() == 0 { return .None }
+	var pos = 0
+	for pos <= q.Len() {
+		var amp = pos
+		for amp < q.Len() && q.ByteAt(amp) != b'&' {
+			amp += 1
+		}
+		let part = q.Slice(pos, amp)
+		pos = amp + 1
+		if part.Len() == 0 { continue }
+		let eq = IndexOfByte(part, b'=')
+		if eq < 0 {
+			if QueryUnescapeLossy(part) == key { return .Some("") }
+		} else {
+			let k = QueryUnescapeLossy(part.Slice(0, eq))
+			if k == key { return .Some(QueryUnescapeLossy(part.Slice(eq + 1, part.Len()))) }
+		}
+	}
+	.None
+}
+
+fun LookupQueryAll(rawQuery: String, key: String) -> List[String] {
+	let out: List[String] = []
+	let q = if rawQuery.StartsWith("?") { rawQuery.Slice(1, rawQuery.Len()) } else { rawQuery }
+	if q.Len() == 0 { return out }
+	var pos = 0
+	for pos <= q.Len() {
+		var amp = pos
+		for amp < q.Len() && q.ByteAt(amp) != b'&' {
+			amp += 1
+		}
+		let part = q.Slice(pos, amp)
+		pos = amp + 1
+		if part.Len() == 0 { continue }
+		let eq = IndexOfByte(part, b'=')
+		if eq < 0 {
+			if QueryUnescapeLossy(part) == key {
+				out.Push("")
+			}
+		} else {
+			let k = QueryUnescapeLossy(part.Slice(0, eq))
+			if k == key {
+				out.Push(QueryUnescapeLossy(part.Slice(eq + 1, part.Len())))
+			}
+		}
+	}
+	out
+}
+
+/// Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
+pub struct Context {
+	pub req: http.Request
+	pub path: String
+	pub rawQuery: String
+	pub params: Map[String, String]
+}
+
+def Context {
+	/// Constructs a `Context` from an `http.Request`, splitting and normalizing `req.path`.
+	pub fun New(req: http.Request) -> Context {
+		let sp = SplitPathAndQuery(req.path)
+		Context{
+			req: req
+			path: CleanPath(sp.0)
+			rawQuery: sp.1
+			params: [:]
+		}
+	}
+
+	/// Returns the uppercase HTTP request method (e.g. `"GET"`, `"POST"`).
+
+	pub fun Method(self) -> String {
+		NormalizeMethod(self.req.method)
+	}
+
+	/// Returns the extracted path parameter for `key`, or `""` if absent.
+
+	pub fun Param(self, key: String) -> String {
+		self.params.GetOr(key, "")
+	}
+
+	/// Returns the extracted path parameter for `key`, or `fallback` if absent.
+
+	pub fun ParamOr(self, key: String, fallback: String) -> String {
+		self.params.GetOr(key, fallback)
+	}
+
+	/// Returns `true` if path parameter `key` was captured by the matched route.
+
+	pub fun HasParam(self, key: String) -> Bool {
+		self.params.Has(key)
+	}
+
+	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `""` if absent.
+
+	pub fun Header(self, name: String) -> String {
+		LookupHeaderCI(self.req.headers, name) ?? ""
+	}
+
+	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `fallback` if absent.
+
+	pub fun HeaderOr(self, name: String, fallback: String) -> String {
+		LookupHeaderCI(self.req.headers, name) ?? fallback
+	}
+
+	/// Returns `true` if `self.req.headers` contains `name` (ASCII case-insensitive).
+
+	pub fun HasHeader(self, name: String) -> Bool {
+		HasHeaderCI(self.req.headers, name)
+	}
+
+	/// Looks up the first query parameter matching `key` from `self.rawQuery` (decoding `+` and `%XX`), returning `""` if absent.
+
+	pub fun QueryParam(self, key: String) -> String {
+		LookupQueryFirst(self.rawQuery, key) ?? ""
+	}
+
+	/// Looks up the first query parameter matching `key` from `self.rawQuery`, returning `fallback` if absent.
+
+	pub fun QueryParamOr(self, key: String, fallback: String) -> String {
+		LookupQueryFirst(self.rawQuery, key) ?? fallback
+	}
+
+	/// Returns all decoded values associated with `key` in `self.rawQuery`.
+
+	pub fun QueryAll(self, key: String) -> List[String] {
+		LookupQueryAll(self.rawQuery, key)
+	}
+
+	/// Returns `true` if `key` appears in `self.rawQuery`.
+
+	pub fun HasQuery(self, key: String) -> Bool {
+		match LookupQueryFirst(self.rawQuery, key) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+}
+
+fun CopyMiddlewares(src: List[Middleware]) -> List[Middleware] {
+	let out: List[Middleware] = []
+	for mw in src {
+		out.Push(mw)
+	}
+	out
+}
+
+fun ConcatMiddlewares3(a: List[Middleware], b: List[Middleware], c: List[Middleware]) -> List[Middleware] {
+	let out: List[Middleware] = []
+	for mw in a {
+		out.Push(mw)
+	}
+	for mw in b {
+		out.Push(mw)
+	}
+	for mw in c {
+		out.Push(mw)
+	}
+	out
+}
+
+fun RunChain(mws: List[Middleware], idx: I64, target: Handler, ctx: Context) -> http.Response {
+	if idx >= mws.Len() { return target(ctx) }
+	let mw = mws[idx]
+	mw(ctx, (nextCtx: Context) => RunChain(mws, idx + 1, target, nextCtx))
+}
+
+fun DefaultNotFound(ctx: Context) -> http.Response {
+	_ = ctx
+	http.Response.NotFound("404 Not Found")
+}
+
+fun MethodNotAllowedResponse(allow: String) -> http.Response {
+	let resp = http.Response.New(405, "Method Not Allowed", "405 Method Not Allowed")
+	resp.headers.Set("Allow", allow)
+	resp
+}
+
+fun FinalizeHeadResponse(resp: http.Response) -> http.Response {
+	var out = resp
+	let noBodyStatus = out.status == 204 || out.status == 304 || out.status >= 100 && out.status < 200
+	if !noBodyStatus && !HasHeaderCI(out.headers, "Content-Length") {
+		out.headers.Set("Content-Length", I64ToString(out.body.Len()))
+	}
+	out.body = ""
+	out
+}
+
+/// Applies standard CORS response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`) onto `resp`.
+pub fun ApplyCorsHeaders(resp: http.Response, origin: String) -> http.Response {
+	let allowOrigin = if origin == "" { "*" } else { origin }
+	SetHeaderCI(resp.headers, "Access-Control-Allow-Origin", allowOrigin)
+	if !HasHeaderCI(resp.headers, "Access-Control-Allow-Methods") {
+		SetHeaderCI(resp.headers, "Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+	}
+	if !HasHeaderCI(resp.headers, "Access-Control-Allow-Headers") {
+		SetHeaderCI(resp.headers, "Access-Control-Allow-Headers", "Content-Type, Authorization")
+	}
+	if allowOrigin != "*" && !HasHeaderCI(resp.headers, "Vary") {
+		SetHeaderCI(resp.headers, "Vary", "Origin")
+	}
+	resp
+}
+
+/// Creates a `204 No Content` CORS preflight response for `origin`.
+pub fun CorsResponse(origin: String) -> http.Response {
+	let resp = http.Response.New(204, "No Content", "")
+	_ = resp.headers.Delete("Content-Type")
+	let out = ApplyCorsHeaders(resp, origin)
+	SetHeaderCI(out.headers, "Access-Control-Max-Age", "86400")
+	out
+}
+
+/// Returns a `Middleware` that handles CORS preflight `OPTIONS` requests and attaches CORS headers to all responses.
+pub fun CorsMiddleware(origin: String) -> Middleware {
+	(ctx: Context, next: Handler) => {
+		if ctx.Method() == "OPTIONS" && ctx.Header("Access-Control-Request-Method") != "" {
+			return CorsResponse(origin)
+		}
+		let resp = next(ctx)
+		if ctx.Method() == "OPTIONS" && (resp.status == 404 || resp.status == 405) {
+			return CorsResponse(origin)
+		}
+		ApplyCorsHeaders(resp, origin)
+	}
+}
+
+/// Returns a `Middleware` that sets static key-value headers on every downstream response.
+pub fun StaticHeaders(headers: Map[String, String]) -> Middleware {
+	let snapshot: Map[String, String] = [:]
+	for k, v in headers {
+		snapshot.Set(k, v)
+	}
+	(ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		for k, v in snapshot {
+			SetHeaderCI(resp.headers, k, v)
+		}
+		resp
+	}
+}
+
+/// Returns a `Middleware` that recovers from downstream panics and converts them into `500 Internal Server Error` responses.
+pub fun RecoverMiddleware() -> Middleware {
+	(ctx: Context, next: Handler) => {
+		match recover { next(ctx) } {
+			.Ok(resp) => resp
+			.Err(_) => http.Response.New(500, "Internal Server Error", "500 Internal Server Error")
+		}
+	}
+}
+
+/// HTTP request router supporting static, `:param`, and `*wildcard` patterns, middleware chains, route groups, and sub-router mounting.
+pub struct Router {
+	routes: List[Route]
+	middlewares: List[Middleware]
+	groupMiddlewares: List[Middleware]
+	notFoundBox: List[Handler]
+	prefix: String
+	isGroup: Bool
+}
+
+def Router {
+	/// Creates an empty `Router` with the default `404 Not Found` handler.
+	pub fun New() -> Router {
+		Router{
+			routes: []
+			middlewares: []
+			groupMiddlewares: []
+			notFoundBox: [DefaultNotFound]
+			prefix: "/"
+			isGroup: false
+		}
+	}
+
+	/// Appends a middleware to this router (or to this `WithPrefix` / `WithMiddleware` group scope).
+
+	pub fun Use(var self, mw: Middleware) {
+		if self.isGroup {
+			self.groupMiddlewares.Push(mw)
+		} else {
+			self.middlewares.Push(mw)
+		}
+	}
+
+	/// Returns a scoped `Router` view sharing this router's route table under `prefix`, isolating group middlewares.
+
+	pub fun WithPrefix(self, prefix: String) -> Router {
+		Router{
+			routes: self.routes
+			middlewares: self.middlewares
+			groupMiddlewares: CopyMiddlewares(self.groupMiddlewares)
+			notFoundBox: self.notFoundBox
+			prefix: JoinPattern(self.prefix, prefix)
+			isGroup: true
+		}
+	}
+
+	/// Returns a scoped `Router` view sharing this router's route table with `mw` appended to its group middleware chain.
+
+	pub fun WithMiddleware(self, mw: Middleware) -> Router {
+		let mws = CopyMiddlewares(self.groupMiddlewares)
+		mws.Push(mw)
+		Router{
+			routes: self.routes
+			middlewares: self.middlewares
+			groupMiddlewares: mws
+			notFoundBox: self.notFoundBox
+			prefix: self.prefix
+			isGroup: true
+		}
+	}
+
+	/// Mounts all routes and middlewares from `sub` under `prefix` on this router.
+
+	pub fun Mount(var self, prefix: String, sub: Router) {
+		let basePrefix = JoinPattern(self.prefix, prefix)
+		for rt in sub.routes {
+			let fullPattern = JoinPattern(basePrefix, rt.pattern)
+			let segs = ParsePattern(fullPattern)
+			let combinedMws = ConcatMiddlewares3(self.groupMiddlewares, sub.middlewares, rt.middlewares)
+			self.UpsertRoute(Route{
+				method: rt.method
+				pattern: fullPattern
+				segs: segs
+				middlewares: combinedMws
+				handler: rt.handler
+			})
+		}
+	}
+
+	/// Replaces the fallback `404 Not Found` handler invoked when no route matches the request path.
+
+	pub fun SetNotFound(var self, handler: (Context) -> http.Response) {
+		self.notFoundBox.Set(0, handler)
+	}
+
+	fun UpsertRoute(var self, route: Route) {
+		var i = 0
+		for i < self.routes.Len() {
+			let cur = self.routes[i]
+			if cur.method == route.method && cur.pattern == route.pattern {
+				self.routes.Set(i, route)
+				return
+			}
+			i += 1
+		}
+		self.routes.Push(route)
+	}
+
+	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
+
+	pub fun Handle(var self, method: String, pattern: String, handler: (Context) -> http.Response) {
+		let normMethod = NormalizeMethod(method)
+		let fullPattern = JoinPattern(self.prefix, pattern)
+		let segs = ParsePattern(fullPattern)
+		let mws = CopyMiddlewares(self.groupMiddlewares)
+		self.UpsertRoute(Route{
+			method: normMethod
+			pattern: fullPattern
+			segs: segs
+			middlewares: mws
+			handler: handler
+		})
+	}
+
+	/// Registers a `GET` route handler.
+
+	pub fun Get(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("GET", pattern, handler)
+	}
+
+	/// Registers a `POST` route handler.
+
+	pub fun Post(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("POST", pattern, handler)
+	}
+
+	/// Registers a `PUT` route handler.
+
+	pub fun Put(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("PUT", pattern, handler)
+	}
+
+	/// Registers a `DELETE` route handler.
+
+	pub fun Delete(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("DELETE", pattern, handler)
+	}
+
+	/// Registers a `PATCH` route handler.
+
+	pub fun Patch(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("PATCH", pattern, handler)
+	}
+
+	/// Registers an explicit `HEAD` route handler (taking precedence over automatic `GET` fallback).
+
+	pub fun Head(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("HEAD", pattern, handler)
+	}
+
+	/// Registers an `OPTIONS` route handler.
+
+	pub fun Options(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("OPTIONS", pattern, handler)
+	}
+
+	/// Registers a catch-all method handler matching any HTTP verb on `pattern`.
+
+	pub fun Any(var self, pattern: String, handler: (Context) -> http.Response) {
+		self.Handle("*", pattern, handler)
+	}
+
+	/// Returns the number of registered routes in this router.
+
+	pub fun RouteCount(self) -> I64 {
+		self.routes.Len()
+	}
+
+	fun AllowedMethodsFor(self, reqSegs: List[String]) -> String {
+		let allowed: Map[String, Bool] = [:]
+		for rt in self.routes {
+			if rt.method != "*" {
+				if let .Some(_) = MatchSegments(rt.segs, reqSegs) {
+					allowed.Set(rt.method, true)
+				}
+			}
+		}
+		if allowed.Len() == 0 { return "" }
+		var methods = allowed.Keys()
+		methods.Sort()
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < methods.Len() {
+			if i > 0 {
+				sb.Append(", ")
+			}
+			sb.Append(methods[i])
+			i += 1
+		}
+		sb.Build()
+	}
+
+	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+
+	pub fun Dispatch(self, req: http.Request) -> http.Response {
+		let reqMethod = NormalizeMethod(req.method)
+		let split = SplitPathAndQuery(req.path)
+		let normPath = CleanPath(split.0)
+		let rawQuery = split.1
+		let reqSegs = SplitSegments(normPath)
+
+		var bestIdx: I64 = -1
+		var bestParams: Map[String, String] = [:]
+		var i = 0
+		for i < self.routes.Len() {
+			let rt = self.routes[i]
+			let mRank = MethodMatchRank(rt.method, reqMethod)
+			if mRank > 0 {
+				if let .Some(params) = MatchSegments(rt.segs, reqSegs) {
+					if bestIdx < 0 {
+						bestIdx = i
+						bestParams = params
+					} else {
+						let prev = self.routes[bestIdx]
+						let spec = CompareSpecificity(rt.segs, prev.segs, reqSegs.Len())
+						if spec > 0 {
+							bestIdx = i
+							bestParams = params
+						} else if spec == 0 {
+							let prevMRank = MethodMatchRank(prev.method, reqMethod)
+							if mRank > prevMRank {
+								bestIdx = i
+								bestParams = params
+							}
+						}
+					}
+				}
+			}
+			i += 1
+		}
+
+		var target: Handler = self.notFoundBox[0]
+		var initialParams: Map[String, String] = [:]
+
+		if bestIdx >= 0 {
+			let matched = self.routes[bestIdx]
+			initialParams = bestParams
+			let routeMws = matched.middlewares
+			let routeHandler = matched.handler
+			if routeMws.Len() == 0 {
+				target = routeHandler
+			} else {
+				target = (innerCtx: Context) => RunChain(routeMws, 0, routeHandler, innerCtx)
+			}
+		} else {
+			let allow = self.AllowedMethodsFor(reqSegs)
+			if allow != "" {
+				target = (unusedCtx: Context) => {
+					_ = unusedCtx
+					MethodNotAllowedResponse(allow)
+				}
+			}
+		}
+
+		let ctx = Context{
+			req: req
+			path: normPath
+			rawQuery: rawQuery
+			params: initialParams
+		}
+		var resp = RunChain(self.middlewares, 0, target, ctx)
+		if reqMethod == "HEAD" {
+			resp = FinalizeHeadResponse(resp)
+		}
+		resp
+	}
+
+	/// Accepts and dispatches a single HTTP/1.1 connection on `listener`.
+
+	pub fun ServeOne(self, listener: net.TcpListener) -> Unit ! String {
+		let r = self
+		http.ServeOne(listener, (req: http.Request) => r.Dispatch(req))
+	}
+
+	/// Starts a concurrent HTTP/1.1 server on `host:port` dispatching incoming requests through this `Router`.
+
+	pub fun Serve(self, host: String, port: I64) -> Unit ! String {
+		let r = self
+		http.Serve(host, port, (req: http.Request) => r.Dispatch(req))
+	}
+}

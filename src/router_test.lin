@@ -1,0 +1,316 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.testing
+
+fun MakeReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun MakeReqWithHeaders(method: String, path: String, headers: Map[String, String], body: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: headers
+		body: body
+	}
+}
+
+@Test
+fun TestStaticParamAndWildcardPriority(t: ^testing.Test) {
+	var r = Router.New()
+
+	// Register from least specific to most specific to verify priority is order-independent.
+	r.Get("/*catchall", (ctx: Context) => http.Response.Ok("catchall:" + ctx.Param("catchall")))
+	r.Get("/files/*filepath", (ctx: Context) => http.Response.Ok("wild:" + ctx.Param("filepath")))
+	r.Get("/files/:name", (ctx: Context) => http.Response.Ok("param:" + ctx.Param("name") + ":" + ctx.ParamOr("missing", "fb")))
+	r.Get("/files/latest", (_ctx: Context) => http.Response.Ok("static:latest"))
+	r.Get("/users/:id/:action", (ctx: Context) => http.Response.Ok("action:" + ctx.Param("id") + ":" + ctx.Param("action")))
+	r.Get("/users/:id/activate", (ctx: Context) => http.Response.Ok("activate:" + ctx.Param("id")))
+	r.Get("/users/me", (_ctx: Context) => http.Response.Ok("static:me"))
+	r.Get("/", (_ctx: Context) => http.Response.Ok("root"))
+
+	t.Equal(r.RouteCount(), 8)
+
+	t.Equal(r.Dispatch(MakeReq("GET", "/")).body, "root")
+	t.Equal(r.Dispatch(MakeReq("GET", "/other/sub/page")).body, "catchall:other/sub/page")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/latest")).body, "static:latest")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/readme.md")).body, "param:readme.md:fb")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/css/app.css")).body, "wild:css/app.css")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/")).body, "wild:")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/me")).body, "static:me")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/42/activate")).body, "activate:42")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/42/suspend")).body, "action:42:suspend")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/alice%20smith/profile")).body, "action:alice smith:profile")
+}
+
+@Test
+fun TestPathNormalizationQueryAndHeaders(t: ^testing.Test) {
+	t.Equal(CleanPath(""), "/")
+	t.Equal(CleanPath("///"), "/")
+	t.Equal(CleanPath("/api//v1/./users/../posts/"), "/api/v1/posts")
+	t.Equal(CleanPath("/../../etc/hosts"), "/etc/hosts")
+
+	var r = Router.New()
+	r.Get("/api/v1/users/:id", (ctx: Context) => {
+		let tags = ctx.QueryAll("tag")
+		let tagJoined = if tags.Len() == 2 { tags[0] + "," + tags[1] } else { "bad" }
+		let flagState = if ctx.HasQuery("flag") && ctx.QueryParamOr("flag", "x") == "" { "flag-empty" } else { "no-flag" }
+		let sb = StringBuilder.New()
+		sb.Append("path=")
+		sb.Append(ctx.path)
+		sb.Append("|id=")
+		sb.Append(ctx.Param("id"))
+		sb.Append("|q=")
+		sb.Append(ctx.QueryParam("q"))
+		sb.Append("|page=")
+		sb.Append(ctx.QueryParamOr("page", "1"))
+		sb.Append("|tags=")
+		sb.Append(tagJoined)
+		sb.Append("|")
+		sb.Append(flagState)
+		sb.Append("|key=")
+		sb.Append(ctx.Header("X-API-KEY"))
+		sb.Append("|missingHdr=")
+		sb.Append(ctx.HeaderOr("X-Missing", "none"))
+		http.Response.Ok(sb.Build())
+	})
+
+	let hdrs: Map[String, String] = ["x-api-key": "lin-secret", "Accept": "text/plain"]
+	let req = MakeReqWithHeaders("get", "/api//v1/./items/../users/99/?q=hello+world&tag=lin&tag=%E8%B7%AF%E7%94%B1&flag#frag", hdrs, "")
+	let resp = r.Dispatch(req)
+	t.Equal(resp.status, 200)
+	t.Equal(resp.body, "path=/api/v1/users/99|id=99|q=hello world|page=1|tags=lin,路由|flag-empty|key=lin-secret|missingHdr=none")
+}
+
+@Test
+fun TestMethodsHeadFallbackAndAny(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/articles/:slug", (ctx: Context) => http.Response.Ok("slug:" + ctx.Param("slug")))
+	r.Post("/articles", (ctx: Context) => http.Response.New(201, "Created", ctx.req.body))
+	r.Put("/articles/:slug", (ctx: Context) => http.Response.Ok("put:" + ctx.Param("slug")))
+	r.Patch("/articles/:slug", (ctx: Context) => http.Response.Ok("patch:" + ctx.Param("slug")))
+	r.Delete("/articles/:slug", (ctx: Context) => http.Response.Ok("del:" + ctx.Param("slug")))
+	r.Options("/articles", (_ctx: Context) => http.Response.New(204, "No Content", ""))
+
+	// Automatic HEAD fallback to GET preserves Content-Length and strips body.
+	let headFallback = r.Dispatch(MakeReq("HEAD", "/articles/lin-router"))
+	t.Equal(headFallback.status, 200)
+	t.Equal(headFallback.body, "")
+	t.Equal(headFallback.headers.GetOr("Content-Length", ""), "15")
+
+	// Explicit HEAD overrides GET fallback on the same pattern.
+	r.Get("/probe", (_ctx: Context) => http.Response.Ok("get-probe"))
+	r.Head("/probe", (_ctx: Context) => {
+		let resp = http.Response.Ok("")
+		resp.headers.Set("X-Head-Mode", "explicit")
+		resp.headers.Set("Content-Length", "99")
+		resp
+	})
+	let explicitHead = r.Dispatch(MakeReq("HEAD", "/probe"))
+	t.Equal(explicitHead.status, 200)
+	t.Equal(explicitHead.body, "")
+	t.Equal(explicitHead.headers.GetOr("X-Head-Mode", ""), "explicit")
+	t.Equal(explicitHead.headers.GetOr("Content-Length", ""), "99")
+	t.Equal(r.Dispatch(MakeReq("GET", "/probe")).body, "get-probe")
+
+	// Verb helpers and Any route precedence.
+	let postReq = MakeReqWithHeaders("POST", "/articles", [:], "payload")
+	let postResp = r.Dispatch(postReq)
+	t.Equal(postResp.status, 201)
+	t.Equal(postResp.body, "payload")
+	t.Equal(r.Dispatch(MakeReq("PUT", "/articles/a")).body, "put:a")
+	t.Equal(r.Dispatch(MakeReq("PATCH", "/articles/a")).body, "patch:a")
+	t.Equal(r.Dispatch(MakeReq("DELETE", "/articles/a")).body, "del:a")
+	t.Equal(r.Dispatch(MakeReq("OPTIONS", "/articles")).status, 204)
+
+	r.Any("/hook", (ctx: Context) => http.Response.Ok("any:" + ctx.Method()))
+	r.Get("/hook", (_ctx: Context) => http.Response.Ok("explicit-get"))
+	t.Equal(r.Dispatch(MakeReq("GET", "/hook")).body, "explicit-get")
+	t.Equal(r.Dispatch(MakeReq("POST", "/hook")).body, "any:POST")
+	t.Equal(r.Dispatch(MakeReq("PROPFIND", "/hook")).body, "any:PROPFIND")
+}
+
+@Test
+fun TestMethodNotAllowedAndCustomNotFound(t: ^testing.Test) {
+	var r = Router.New()
+	r.Post("/orders", (_ctx: Context) => http.Response.Ok("created"))
+	r.Get("/orders", (_ctx: Context) => http.Response.Ok("listed"))
+	r.Put("/orders/:id", (_ctx: Context) => http.Response.Ok("updated"))
+	r.Delete("/orders/:id", (_ctx: Context) => http.Response.Ok("deleted"))
+
+	let r405 = r.Dispatch(MakeReq("DELETE", "/orders"))
+	t.Equal(r405.status, 405)
+	t.Equal(r405.headers.GetOr("Allow", ""), "GET, POST")
+
+	let r405Param = r.Dispatch(MakeReq("PATCH", "/orders/100"))
+	t.Equal(r405Param.status, 405)
+	t.Equal(r405Param.headers.GetOr("Allow", ""), "DELETE, PUT")
+
+	// Default 404 before custom NotFound is configured.
+	let default404 = r.Dispatch(MakeReq("GET", "/nonexistent"))
+	t.Equal(default404.status, 404)
+
+	// Custom NotFound handler receives normalized path & query context.
+	r.SetNotFound((ctx: Context) => { http.Response.New(404, "Not Found", "custom404:" + ctx.path + ":" + ctx.QueryParam("from")) })
+	let custom404 = r.Dispatch(MakeReq("GET", "/missing/page/?from=nav"))
+	t.Equal(custom404.status, 404)
+	t.Equal(custom404.body, "custom404:/missing/page:nav")
+}
+
+@Test
+fun TestMiddlewareExecutionOrderAndBuiltins(t: ^testing.Test) {
+	var r = Router.New()
+	r.Use(RecoverMiddleware())
+	r.Use(CorsMiddleware("https://lin-lang.org"))
+	r.Use(StaticHeaders(["X-Content-Type-Options": "nosniff"]))
+	r.Use((ctx: Context, next: Handler) => {
+		let seenId = ctx.ParamOr("id", "-")
+		let resp = next(ctx)
+		http.Response.New(resp.status, resp.statusText, "mw1(" + seenId + ")>[" + resp.body + "]>mw1")
+	})
+	r.Use((ctx: Context, next: Handler) => {
+		if ctx.Header("Authorization") == "deny" {
+			return http.Response.New(401, "Unauthorized", "blocked")
+		}
+		let resp = next(ctx)
+		http.Response.New(resp.status, resp.statusText, "mw2>[" + resp.body + "]>mw2")
+	})
+
+	r.Get("/items/:id", (ctx: Context) => http.Response.Ok("item:" + ctx.Param("id")))
+	r.Get("/boom", (ctx: Context) => {
+		if ctx.path == "/boom" {
+			panic "unexpected crash"
+		}
+		http.Response.Ok("ok")
+	})
+
+	// Normal middleware chain wrapping order: outer -> inner -> handler -> inner -> outer.
+	let ok = r.Dispatch(MakeReq("GET", "/items/7"))
+	t.Equal(ok.status, 200)
+	t.Equal(ok.body, "mw1(7)>[mw2>[item:7]>mw2]>mw1")
+	t.Equal(ok.headers.GetOr("Access-Control-Allow-Origin", ""), "https://lin-lang.org")
+	t.Equal(ok.headers.GetOr("Vary", ""), "Origin")
+	t.Equal(ok.headers.GetOr("X-Content-Type-Options", ""), "nosniff")
+
+	// Short-circuit in mw2 still unwinds through outer mw1 and static/CORS middlewares.
+	let deniedReq = MakeReqWithHeaders("GET", "/items/7", ["authorization": "deny"], "")
+	let denied = r.Dispatch(deniedReq)
+	t.Equal(denied.status, 401)
+	t.Equal(denied.body, "mw1(7)>[blocked]>mw1")
+	t.Equal(denied.headers.GetOr("Access-Control-Allow-Origin", ""), "https://lin-lang.org")
+
+	// CORS preflight OPTIONS short-circuits with 204 No Content.
+	let preflightReq = MakeReqWithHeaders("OPTIONS", "/items/7", ["Access-Control-Request-Method": "DELETE"], "")
+	let preflight = r.Dispatch(preflightReq)
+	t.Equal(preflight.status, 204)
+	t.Equal(preflight.headers.GetOr("Access-Control-Allow-Origin", ""), "https://lin-lang.org")
+	t.Equal(preflight.headers.GetOr("Access-Control-Max-Age", ""), "86400")
+
+	// Panic recovery middleware converts panic into 500 Internal Server Error.
+	let recovered = r.Dispatch(MakeReq("GET", "/boom"))
+	t.Equal(recovered.status, 500)
+}
+
+@Test
+fun TestWithPrefixGroupsAndSubRouterMounting(t: ^testing.Test) {
+	var root = Router.New()
+	root.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("G(" + resp.body + ")")
+	})
+	root.Get("/health", (_ctx: Context) => http.Response.Ok("ok"))
+	var special = root.WithMiddleware((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("SINGLE(" + resp.body + ")")
+	})
+	special.Get("/special", (_ctx: Context) => http.Response.Ok("star"))
+
+	// Scoped WithPrefix + nested WithPrefix with isolated middlewares.
+	var api = root.WithPrefix("/api/v1")
+	api.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("API(" + resp.body + ")")
+	})
+	api.Get("/me", (_ctx: Context) => http.Response.Ok("user"))
+
+	var admin = api.WithPrefix("admin/")
+	admin.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("ADM(" + resp.body + ")")
+	})
+	admin.Get("/stats", (_ctx: Context) => http.Response.Ok("metrics"))
+
+	// Standalone sub-router mounted onto root (with sub.Use called after sub.Get).
+	var library = Router.New()
+	library.Get("/books/:bookId", (ctx: Context) => http.Response.Ok("book:" + ctx.Param("bookId")))
+	library.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("LIB(" + resp.body + ")")
+	})
+	root.Mount("/library", library)
+
+	t.Equal(root.Dispatch(MakeReq("GET", "/health")).body, "G(ok)")
+	t.Equal(root.Dispatch(MakeReq("GET", "/special")).body, "G(SINGLE(star))")
+	t.Equal(root.Dispatch(MakeReq("GET", "/api/v1/me")).body, "G(API(user))")
+	t.Equal(root.Dispatch(MakeReq("GET", "/api/v1/admin/stats")).body, "G(API(ADM(metrics)))")
+	t.Equal(root.Dispatch(MakeReq("GET", "/library/books/42")).body, "G(LIB(book:42))")
+
+	// Also verify compatibility with http.ParseRequest wire parsing.
+	let rawWire = "GET /library/books/108?format=epub HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	match http.ParseRequest(rawWire) {
+		.Ok(parsedReq) => {
+			let wireResp = root.Dispatch(parsedReq)
+			t.Equal(wireResp.status, 200)
+			t.Equal(wireResp.body, "G(LIB(book:108))")
+		}
+		.Err(e) => t.Fail("ParseRequest failed: " + e)
+	}
+}
+
+@Test
+fun TestCombinedParamWildcardRouteOverrideAndContextPropagation(t: ^testing.Test) {
+	var r = Router.New()
+
+	// Middleware mutating Context and forwarding enriched Context to downstream handler.
+	r.Use((ctx: Context, next: Handler) => {
+		var nextCtx = ctx
+		nextCtx.params.Set("requestId", "req-001")
+		next(nextCtx)
+	})
+
+	// Combined :param + *wildcard route (e.g. GitHub-style blob path).
+	r.Get("/repos/:owner/:repo/blob/*filepath", (ctx: Context) => { http.Response.Ok(ctx.Param("owner") + "/" + ctx.Param("repo") + ":" + ctx.Param("filepath") + "#" + ctx.Param("requestId")) })
+
+	let blobResp = r.Dispatch(MakeReq("GET", "/repos/xcmrfc-thanos/router/blob/src/router.lin"))
+	t.Equal(blobResp.status, 200)
+	t.Equal(blobResp.body, "xcmrfc-thanos/router:src/router.lin#req-001")
+
+	// Re-registering the exact same method + normalized pattern updates the route in-place.
+	r.Get("/version", (_ctx: Context) => http.Response.Ok("v0"))
+	let countBefore = r.RouteCount()
+	r.Get("/version/", (_ctx: Context) => http.Response.Ok("v1"))
+	t.Equal(r.RouteCount(), countBefore)
+	t.Equal(r.Dispatch(MakeReq("GET", "/version")).body, "v1")
+
+	// Direct helper checks: Context.New, CorsResponse("*"), ApplyCorsHeaders(resp, "*").
+	let standaloneCtx = Context.New(MakeReq("POST", "/demo//item/?k=1"))
+	t.Equal(standaloneCtx.Method(), "POST")
+	t.Equal(standaloneCtx.path, "/demo/item")
+	t.Equal(standaloneCtx.rawQuery, "k=1")
+	t.Equal(standaloneCtx.QueryParam("k"), "1")
+	t.Assert(!standaloneCtx.HasParam("id"))
+	t.Assert(!standaloneCtx.HasHeader("Authorization"))
+
+	let starCors = ApplyCorsHeaders(http.Response.Ok("ok"), "*")
+	t.Equal(starCors.headers.GetOr("Access-Control-Allow-Origin", ""), "*")
+	t.Assert(!starCors.headers.Has("Vary"))
+	let pre = CorsResponse("")
+	t.Equal(pre.status, 204)
+	t.Equal(pre.headers.GetOr("Access-Control-Allow-Origin", ""), "*")
+}
