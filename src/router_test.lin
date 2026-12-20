@@ -463,6 +463,96 @@ fun TestMiddlewareChainCacheInvalidationAndHotPath(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestPathCacheEncodedStaticDynamicMixedAndInvalidation(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/static/hello", (_ctx: Context) => http.Response.Ok("static"))
+	r.Get("/encoded/hello%20world", (ctx: Context) => http.Response.Ok("enc:" + ctx.path))
+	r.Get("/files/:name", (ctx: Context) => http.Response.Ok("file:" + ctx.Param("name")))
+	r.Get("/files/:name/meta", (ctx: Context) => http.Response.Ok("meta:" + ctx.Param("name")))
+	r.Get("/tree/*rest", (ctx: Context) => http.Response.Ok("tree:" + ctx.Param("rest")))
+
+	// Static, encoded static, dynamic, mixed param+static, and wildcard paths across repeated
+	// dispatches must keep identical decoding and matching on both cold and cached lookups.
+	t.Equal(r.Dispatch(MakeReq("GET", "/static/hello")).body, "static")
+	t.Equal(r.Dispatch(MakeReq("GET", "/static/hello")).body, "static")
+	t.Equal(r.Dispatch(MakeReq("GET", "/encoded/hello%20world")).body, "enc:/encoded/hello%20world")
+	t.Equal(r.Dispatch(MakeReq("GET", "/encoded/hello%20world")).body, "enc:/encoded/hello%20world")
+	t.Equal(r.Dispatch(MakeReq("GET", "/encoded/hello world")).body, "enc:/encoded/hello world")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%20b")).body, "file:a b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%20b")).body, "file:a b")
+	// Percent-encoded slash stays inside one segment instead of splitting the path.
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb/meta")).body, "meta:a/b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb/meta")).body, "meta:a/b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Fd")).body, "tree:a b/c/d")
+	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Fd")).body, "tree:a b/c/d")
+
+	// HEAD fallback and 405 Allow stay correct on cached path entries.
+	let head = r.Dispatch(MakeReq("HEAD", "/files/a%20b"))
+	t.Equal(head.status, 200)
+	t.Equal(head.body, "")
+	t.Equal(head.headers.GetOr("Content-Length", ""), "8")
+	let head2 = r.Dispatch(MakeReq("HEAD", "/files/a%20b"))
+	t.Equal(head2.status, 200)
+	t.Equal(head2.body, "")
+	let denied1 = r.Dispatch(MakeReq("DELETE", "/files/a%20b"))
+	t.Equal(denied1.status, 405)
+	t.Equal(denied1.headers.GetOr("Allow", ""), "GET")
+	let denied2 = r.Dispatch(MakeReq("DELETE", "/files/a%20b"))
+	t.Equal(denied2.status, 405)
+	t.Equal(denied2.headers.GetOr("Allow", ""), "GET")
+	let missEncoded = r.Dispatch(MakeReq("GET", "/missing/%E8%B7%AF"))
+	t.Equal(missEncoded.status, 404)
+	t.Equal(r.Dispatch(MakeReq("GET", "/missing/%E8%B7%AF")).status, 404)
+
+	// Route registration invalidates cached 404/405 matches, including via shared group views.
+	t.Equal(r.Dispatch(MakeReq("GET", "/late")).status, 404)
+	t.Equal(r.Dispatch(MakeReq("GET", "/late")).status, 404)
+	r.Get("/late", (_ctx: Context) => http.Response.Ok("late"))
+	t.Equal(r.Dispatch(MakeReq("GET", "/late")).body, "late")
+	t.Equal(r.Dispatch(MakeReq("GET", "/late")).body, "late")
+
+	t.Equal(r.Dispatch(MakeReq("POST", "/late")).status, 405)
+	r.Post("/late", (_ctx: Context) => http.Response.Ok("late-post"))
+	t.Equal(r.Dispatch(MakeReq("POST", "/late")).body, "late-post")
+	t.Equal(r.Dispatch(MakeReq("POST", "/late")).body, "late-post")
+
+	var root = Router.New()
+	t.Equal(root.Dispatch(MakeReq("GET", "/g/deferred")).status, 404)
+	var group = root.WithPrefix("/g")
+	group.Get("/deferred", (_ctx: Context) => http.Response.Ok("group-late"))
+	t.Equal(root.Dispatch(MakeReq("GET", "/g/deferred")).body, "group-late")
+
+	t.Equal(r.Dispatch(MakeReq("GET", "/mounted/ping")).status, 404)
+	var sub = Router.New()
+	sub.Get("/ping", (_ctx: Context) => http.Response.Ok("pong"))
+	r.Mount("/mounted", sub)
+	t.Equal(r.Dispatch(MakeReq("GET", "/mounted/ping")).body, "pong")
+
+	// Replacing an already cached route must invalidate and serve the new handler.
+	r.Get("/replace", (_ctx: Context) => http.Response.Ok("v1"))
+	t.Equal(r.Dispatch(MakeReq("GET", "/replace")).body, "v1")
+	t.Equal(r.Dispatch(MakeReq("GET", "/replace")).body, "v1")
+	r.Get("/replace", (_ctx: Context) => http.Response.Ok("v2"))
+	t.Equal(r.Dispatch(MakeReq("GET", "/replace")).body, "v2")
+	t.Equal(r.Dispatch(MakeReq("GET", "/replace")).body, "v2")
+
+	// Cache overflow stays bounded and keeps matching correct after eviction.
+	var i: I64 = 0
+	for i < 300 {
+		let bulk = r.Dispatch(MakeReq("GET", "/bulk/" + I64ToString(i)))
+		if bulk.status != 404 {
+			t.Fail("unexpected bulk status at " + I64ToString(i))
+			break
+		}
+		i += 1
+	}
+	t.Equal(r.Dispatch(MakeReq("GET", "/static/hello")).body, "static")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
+}
+
 @Bench
 fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
 	var r = Router.New()

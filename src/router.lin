@@ -35,6 +35,29 @@ struct NotFoundEntry {
 	cachedChain: Handler
 }
 
+struct CachedRouteMatch {
+	bestIdx: I64
+	methodNotAllowed: Bool
+	allowMethods: String
+}
+
+struct PathCacheEntry {
+	normPath: String
+	rawQuery: String
+	reqSegs: List[String]
+	matches: Map[String, CachedRouteMatch]
+}
+
+const MAX_PATH_CACHE: I64 = 256
+
+fun ClearPathCache(cache: Map[String, PathCacheEntry]) {
+	if cache.Len() == 0 { return }
+	let keys = cache.Keys()
+	for k in keys {
+		_ = cache.Delete(k)
+	}
+}
+
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
 	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
@@ -752,6 +775,7 @@ pub struct Router {
 	staticIndex: Map[String, List[I64]]
 	dynamicRoutes: List[I64]
 	notAllowedCache: List[NotFoundEntry] = []
+	pathCache: Map[String, PathCacheEntry] = [:]
 }
 
 def Router {
@@ -770,6 +794,7 @@ def Router {
 			isGroup: false
 			staticIndex: [:]
 			dynamicRoutes: []
+			pathCache: [:]
 		}
 	}
 
@@ -795,6 +820,7 @@ def Router {
 			isGroup: true
 			staticIndex: self.staticIndex
 			dynamicRoutes: self.dynamicRoutes
+			pathCache: self.pathCache
 		}
 	}
 
@@ -812,6 +838,7 @@ def Router {
 			isGroup: true
 			staticIndex: self.staticIndex
 			dynamicRoutes: self.dynamicRoutes
+			pathCache: self.pathCache
 		}
 	}
 
@@ -843,6 +870,7 @@ def Router {
 	}
 
 	fun UpsertRoute(var self, route: Route) {
+		ClearPathCache(self.pathCache)
 		var existing: I64 = -1
 		var i = 0
 		for i < self.routes.Len() {
@@ -981,15 +1009,7 @@ def Router {
 		}
 	}
 
-	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
-
-	pub fun Dispatch(self, req: http.Request) -> http.Response {
-		let reqMethod = NormalizeMethod(req.method)
-		let split = SplitPathAndQuery(req.path)
-		let normPath = CleanPath(split.0)
-		let rawQuery = split.1
-		let reqSegs = DecodeSegments(SplitSegments(normPath))
-
+	fun MatchRequest(self, reqSegs: List[String], reqMethod: String) -> CachedRouteMatch {
 		let candidates: List[I64] = []
 		self.CandidateRouteIndices(reqSegs, candidates)
 
@@ -1018,19 +1038,62 @@ def Router {
 			}
 		}
 
+		if bestIdx >= 0 {
+			return CachedRouteMatch{ bestIdx: bestIdx; methodNotAllowed: false; allowMethods: "" }
+		}
+		let allowMethods = self.AllowedMethodsFor(reqSegs, candidates)
+		CachedRouteMatch{
+			bestIdx: -1
+			methodNotAllowed: allowMethods != ""
+			allowMethods: allowMethods
+		}
+	}
+
+	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+
+	pub fun Dispatch(self, req: http.Request) -> http.Response {
+		let reqMethod = NormalizeMethod(req.method)
+		var entry = PathCacheEntry{
+			normPath: "/"
+			rawQuery: ""
+			reqSegs: []
+			matches: [:]
+		}
+		if let .Some(cachedPath) = self.pathCache.Get(req.path) {
+			entry = cachedPath
+		} else {
+			let split = SplitPathAndQuery(req.path)
+			let normPath = CleanPath(split.0)
+			let rawSegs = SplitSegments(normPath)
+			// Skip per-segment unescape allocations when the normalized path contains no `%`.
+			let reqSegs = if IndexOfByte(normPath, b'%') < 0 { rawSegs } else { DecodeSegments(rawSegs) }
+			entry = PathCacheEntry{
+				normPath: normPath
+				rawQuery: split.1
+				reqSegs: reqSegs
+				matches: [:]
+			}
+			if self.pathCache.Len() >= MAX_PATH_CACHE {
+				ClearPathCache(self.pathCache)
+			}
+			self.pathCache.Set(req.path, entry)
+		}
+		let matched = if let .Some(cachedMatch) = entry.matches.Get(reqMethod) {
+			cachedMatch
+		} else {
+			let computed = self.MatchRequest(entry.reqSegs, reqMethod)
+			entry.matches.Set(reqMethod, computed)
+			computed
+		}
+
 		let mwsLen = self.middlewares.Len()
 		var initialParams: Map[String, String] = [:]
-		var methodNotAllowed = false
-		var allowMethods = ""
+		let bestIdx = matched.bestIdx
+		let methodNotAllowed = matched.methodNotAllowed
+		let allowMethods = matched.allowMethods
 
 		if bestIdx >= 0 {
-			let matched = self.routes[bestIdx]
-			initialParams = BuildParams(bestSegs, reqSegs)
-		} else {
-			allowMethods = self.AllowedMethodsFor(reqSegs, candidates)
-			if allowMethods != "" {
-				methodNotAllowed = true
-			}
+			initialParams = BuildParams(self.routes[bestIdx].segs, entry.reqSegs)
 		}
 
 		// Cache the router-level middleware chain per route / not-found entry; invalidated when
@@ -1076,7 +1139,7 @@ def Router {
 			}
 		}
 
-		var ctx = BuildContext(req, normPath, rawQuery, initialParams)
+		var ctx = BuildContext(req, entry.normPath, entry.rawQuery, initialParams)
 		if methodNotAllowed {
 			ctx.internalAllow = allowMethods
 		}
