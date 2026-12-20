@@ -803,10 +803,10 @@ def Router {
 			middlewares: []
 			groupMiddlewares: []
 			notFoundBox: [NotFoundEntry{
-			handler: DefaultNotFound
-			cachedMwLen: -1
-			cachedChain: DefaultNotFound
-		}]
+				handler: DefaultNotFound
+				cachedMwLen: -1
+				cachedChain: DefaultNotFound
+			}]
 			prefix: "/"
 			isGroup: false
 			staticIndex: [:]
@@ -1183,13 +1183,13 @@ def Router {
 		let reqMethod = NormalizeMethod(req.method)
 		let planBox = box DispatchPlanBox{
 			val: DispatchPlan{
-			normPath: "/"
-			rawQuery: ""
-			initialParams: [:]
-			methodNotAllowed: false
-			allowMethods: ""
-			chain: DefaultNotFound
-		}
+				normPath: "/"
+				rawQuery: ""
+				initialParams: [:]
+				methodNotAllowed: false
+				allowMethods: ""
+				chain: DefaultNotFound
+			}
 			panicked: false
 			panicMsg: ""
 		}
