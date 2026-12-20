@@ -314,3 +314,87 @@ fun TestCombinedParamWildcardRouteOverrideAndContextPropagation(t: ^testing.Test
 	t.Equal(pre.status, 204)
 	t.Equal(pre.headers.GetOr("Access-Control-Allow-Origin", ""), "*")
 }
+
+@Test
+fun TestIndexUpsertGroupMountAndQueryCache(t: ^testing.Test) {
+	var r = Router.New()
+	let mwHeader = StaticHeaders(["x-global": "1"])
+	r.Use(mwHeader)
+
+	// Initial static, param, any-method and wildcard routes
+	r.Get("/items/new", (ctx: Context) => http.Response.Ok("new:" + ctx.QueryParam("v")))
+	r.Get("/items/:id", (ctx: Context) => http.Response.Ok("old:" + ctx.Param("id")))
+	r.Any("/items/special", (ctx: Context) => http.Response.Ok("any:" + ctx.Method()))
+	r.Get("/assets/*path", (ctx: Context) => http.Response.Ok("asset:" + ctx.Param("path")))
+
+	// Replace existing route (same method+pattern) without duplicating index entries
+	r.Get("/items/new", (ctx: Context) => http.Response.Ok("newer:" + ctx.QueryParam("v")))
+	t.Equal(r.Dispatch(MakeReq("GET", "/items/new?v=42")).body, "newer:42")
+	t.Equal(r.Dispatch(MakeReq("GET", "/items/abc")).body, "old:abc")
+	t.Equal(r.Dispatch(MakeReq("POST", "/items/special")).body, "any:POST")
+
+	// Register routes via group after initial routes (shared index must stay in sync)
+	var api = r.WithPrefix("/api").WithMiddleware(StaticHeaders(["x-group": "g"]))
+	api.Get("/users/:id", (ctx: Context) => http.Response.Ok("user:" + ctx.Param("id")))
+	api.Post("/users", (_ctx: Context) => http.Response.New(201, "Created", "created"))
+	let userResp = r.Dispatch(MakeReq("GET", "/api/users/7"))
+	t.Equal(userResp.body, "user:7")
+	t.Equal(userResp.headers.GetOr("x-group", ""), "g")
+	t.Equal(userResp.headers.GetOr("x-global", ""), "1")
+
+	// 405 Allow must consider all registered methods for the path (not just request method)
+	let wrongMethod = r.Dispatch(MakeReq("DELETE", "/api/users/7"))
+	t.Equal(wrongMethod.status, 405)
+	t.Assert(wrongMethod.headers.GetOr("Allow", "") == "GET", "unexpected Allow: " + wrongMethod.headers.GetOr("Allow", ""))
+
+	// Mount sub-router into parent prefix
+	var sub = Router.New()
+	sub.Get("/ping", (_ctx: Context) => http.Response.Ok("pong"))
+	var parent = Router.New()
+	parent.Mount("/svc", sub)
+	t.Equal(parent.Dispatch(MakeReq("GET", "/svc/ping")).body, "pong")
+
+	// HEAD fallback works through the index and strips body
+	let headResp = r.Dispatch(MakeReq("HEAD", "/items/new"))
+	t.Equal(headResp.status, 200)
+	t.Equal(headResp.body, "")
+	t.Equal(headResp.headers.GetOr("Content-Length", ""), "6")
+
+	// Query cache refreshes when ctx.rawQuery is mutated
+	let qCtx = Context.New(MakeReq("GET", "/x?a=1&b=two"))
+	t.Equal(qCtx.QueryParam("a"), "1")
+	t.Equal(qCtx.QueryParam("b"), "two")
+	var mutated = qCtx
+	mutated.rawQuery = "a=9&c=3"
+	t.Equal(mutated.QueryParam("a"), "9")
+	t.Equal(mutated.QueryParamOr("b", "none"), "none")
+	t.Assert(mutated.HasQuery("c"), "expected c query param")
+}
+
+@Bench
+fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
+	var r = Router.New()
+	var i: I64 = 0
+	for i < 100 {
+		let path = "/api/v1/resource" + I64ToString(i) + "/:id"
+		r.Get(path, (ctx: Context) => http.Response.Ok(ctx.Param("id")))
+		i += 1
+	}
+	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
+	let req = MakeReq("GET", "/users/12345?tag=lin&page=2")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.body.Len())
+	})
+}
+
+@Bench
+fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
+	var r = Router.New()
+	r.Get("/users/:id/posts/:post", (ctx: Context) => http.Response.Ok(ctx.Param("id") + ":" + ctx.Param("post")))
+	let req = MakeReq("GET", "/users/alice%20smith/posts/42?x=1&y=2")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.body.Len())
+	})
+}

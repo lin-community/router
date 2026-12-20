@@ -24,6 +24,7 @@ struct Route {
 	segs: List[PatSeg]
 	middlewares: List[Middleware]
 	handler: Handler
+	chain: Handler
 }
 
 fun HexVal(b: U8) -> I64 {
@@ -82,6 +83,32 @@ fun AsciiUpper(s: String) -> String {
 		let c = s.ByteAt(j)
 		if c >= b'a' && c <= b'z' {
 			sb.AppendByte(c - 32)
+		} else {
+			sb.AppendByte(c)
+		}
+		j += 1
+	}
+	sb.Build()
+}
+
+fun AsciiLower(s: String) -> String {
+	var hasUpper = false
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c >= b'A' && c <= b'Z' {
+			hasUpper = true
+			break
+		}
+		i += 1
+	}
+	if !hasUpper { return s }
+	let sb = StringBuilder.New()
+	var j = 0
+	for j < s.Len() {
+		let c = s.ByteAt(j)
+		if c >= b'A' && c <= b'Z' {
+			sb.AppendByte(c + 32)
 		} else {
 			sb.AppendByte(c)
 		}
@@ -254,67 +281,89 @@ fun ParsePattern(normPattern: String) -> List[PatSeg] {
 	segs
 }
 
-fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, String] {
+fun DecodeSegments(rawSegs: List[String]) -> List[String] {
+	let out: List[String] = []
+	for s in rawSegs {
+		out.Push(PathUnescapeLossy(s))
+	}
+	out
+}
+
+fun MatchSegmentsFast(patSegs: List[PatSeg], reqSegs: List[String]) -> Bool {
 	let pLen = patSegs.Len()
 	let rLen = reqSegs.Len()
-	if pLen == 0 {
-		if rLen == 0 {
-			let empty: Map[String, String] = [:]
-			return .Some(empty)
-		}
-		return .None
-	}
+	if pLen == 0 { return rLen == 0 }
 
 	let hasWild = patSegs[pLen - 1].kind == SEG_WILDCARD
 	if hasWild {
 		let wIdx = pLen - 1
-		if rLen < wIdx { return .None }
-		let params: Map[String, String] = [:]
+		if rLen < wIdx { return false }
 		var i = 0
 		for i < wIdx {
 			let ps = patSegs[i]
-			let val = PathUnescapeLossy(reqSegs[i])
-			if ps.kind == SEG_STATIC {
-				if ps.text != val { return .None }
-			} else if ps.kind == SEG_PARAM {
-				if ps.text != "" {
-					params.Set(ps.text, val)
-				}
-			}
+			if ps.kind == SEG_STATIC && ps.text != reqSegs[i] { return false }
 			i += 1
 		}
-		let sb = StringBuilder.New()
-		var k = wIdx
-		for k < rLen {
-			if k > wIdx {
-				sb.AppendByte(b'/')
-			}
-			sb.Append(PathUnescapeLossy(reqSegs[k]))
-			k += 1
-		}
-		let wildName = patSegs[wIdx].text
-		if wildName != "" {
-			params.Set(wildName, sb.Build())
-		}
-		return .Some(params)
+		return true
 	}
 
-	if pLen != rLen { return .None }
-	let params: Map[String, String] = [:]
+	if pLen != rLen { return false }
 	var i = 0
 	for i < pLen {
 		let ps = patSegs[i]
-		let val = PathUnescapeLossy(reqSegs[i])
-		if ps.kind == SEG_STATIC {
-			if ps.text != val { return .None }
-		} else if ps.kind == SEG_PARAM {
-			if ps.text != "" {
-				params.Set(ps.text, val)
+		if ps.kind == SEG_STATIC && ps.text != reqSegs[i] { return false }
+		i += 1
+	}
+	true
+}
+
+/// Extracts path parameters from already-decoded request segments (only called for winning matches).
+fun BuildParams(patSegs: List[PatSeg], reqSegs: List[String]) -> Map[String, String] {
+	let params: Map[String, String] = [:]
+	let pLen = patSegs.Len()
+	let rLen = reqSegs.Len()
+	if pLen == 0 { return params }
+	let hasWild = patSegs[pLen - 1].kind == SEG_WILDCARD
+	if hasWild {
+		let wIdx = pLen - 1
+		var i = 0
+		for i < wIdx {
+			let ps = patSegs[i]
+			if ps.kind == SEG_PARAM && ps.text != "" {
+				params.Set(ps.text, reqSegs[i])
 			}
+			i += 1
+		}
+		let wildName = patSegs[wIdx].text
+		if wildName != "" {
+			let sb = StringBuilder.New()
+			var k = wIdx
+			for k < rLen {
+				if k > wIdx {
+					sb.AppendByte(b'/')
+				}
+				sb.Append(reqSegs[k])
+				k += 1
+			}
+			params.Set(wildName, sb.Build())
+		}
+		return params
+	}
+	var i = 0
+	for i < pLen {
+		let ps = patSegs[i]
+		if ps.kind == SEG_PARAM && ps.text != "" {
+			params.Set(ps.text, reqSegs[i])
 		}
 		i += 1
 	}
-	.Some(params)
+	params
+}
+
+fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, String] {
+	let decoded = DecodeSegments(reqSegs)
+	if !MatchSegmentsFast(patSegs, decoded) { return .None }
+	.Some(BuildParams(patSegs, decoded))
 }
 
 fun EffectiveSegKind(segs: List[PatSeg], idx: I64) -> I64 {
@@ -379,31 +428,8 @@ fun SetHeaderCI(hdrs: Map[String, String], name: String, val: String) {
 	hdrs.Set(name, val)
 }
 
-fun LookupQueryFirst(rawQuery: String, key: String) -> ?String {
-	let q = if rawQuery.StartsWith("?") { rawQuery.Slice(1, rawQuery.Len()) } else { rawQuery }
-	if q.Len() == 0 { return .None }
-	var pos = 0
-	for pos <= q.Len() {
-		var amp = pos
-		for amp < q.Len() && q.ByteAt(amp) != b'&' {
-			amp += 1
-		}
-		let part = q.Slice(pos, amp)
-		pos = amp + 1
-		if part.Len() == 0 { continue }
-		let eq = IndexOfByte(part, b'=')
-		if eq < 0 {
-			if QueryUnescapeLossy(part) == key { return .Some("") }
-		} else {
-			let k = QueryUnescapeLossy(part.Slice(0, eq))
-			if k == key { return .Some(QueryUnescapeLossy(part.Slice(eq + 1, part.Len()))) }
-		}
-	}
-	.None
-}
-
-fun LookupQueryAll(rawQuery: String, key: String) -> List[String] {
-	let out: List[String] = []
+fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
+	let out: List[struct(String, String)] = []
 	let q = if rawQuery.StartsWith("?") { rawQuery.Slice(1, rawQuery.Len()) } else { rawQuery }
 	if q.Len() == 0 { return out }
 	var pos = 0
@@ -417,17 +443,46 @@ fun LookupQueryAll(rawQuery: String, key: String) -> List[String] {
 		if part.Len() == 0 { continue }
 		let eq = IndexOfByte(part, b'=')
 		if eq < 0 {
-			if QueryUnescapeLossy(part) == key {
-				out.Push("")
-			}
+			out.Push(.(QueryUnescapeLossy(part), ""))
 		} else {
 			let k = QueryUnescapeLossy(part.Slice(0, eq))
-			if k == key {
-				out.Push(QueryUnescapeLossy(part.Slice(eq + 1, part.Len())))
-			}
+			let v = QueryUnescapeLossy(part.Slice(eq + 1, part.Len()))
+			out.Push(.(k, v))
 		}
 	}
 	out
+}
+
+fun LookupQueryFirst(rawQuery: String, key: String) -> ?String {
+	for pair in SplitQueryPairs(rawQuery) {
+		if pair.0 == key { return .Some(pair.1) }
+	}
+	.None
+}
+
+fun LookupQueryAll(rawQuery: String, key: String) -> List[String] {
+	let out: List[String] = []
+	for pair in SplitQueryPairs(rawQuery) {
+		if pair.0 == key {
+			out.Push(pair.1)
+		}
+	}
+	out
+}
+
+fun BuildQueryMap(rawQuery: String) -> Map[String, List[String]] {
+	let map: Map[String, List[String]] = [:]
+	for pair in SplitQueryPairs(rawQuery) {
+		let existing = map.GetOr(pair.0, [])
+		existing.Push(pair.1)
+		map.Set(pair.0, existing)
+	}
+	map
+}
+
+struct QueryCache {
+	raw: String
+	values: Map[String, List[String]]
 }
 
 /// Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
@@ -436,87 +491,114 @@ pub struct Context {
 	pub path: String
 	pub rawQuery: String
 	pub params: Map[String, String]
+	lowerHeaders: Map[String, String]
+	queryCache: List[QueryCache]
+}
+
+fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
+	if headers.Len() == 0 { return [:] }
+	let out: Map[String, String] = [:]
+	for k, v in headers {
+		out.Set(AsciiLower(TrimAsciiSpace(k)), v)
+	}
+	out
+}
+
+fun BuildContext(req: http.Request, normPath: String, rawQuery: String, params: Map[String, String]) -> Context {
+	let emptyCache: List[QueryCache] = []
+	Context{
+		req: req
+		path: normPath
+		rawQuery: rawQuery
+		params: params
+		lowerHeaders: BuildLowerHeaders(req.headers)
+		queryCache: emptyCache
+	}
 }
 
 def Context {
 	/// Constructs a `Context` from an `http.Request`, splitting and normalizing `req.path`.
 	pub fun New(req: http.Request) -> Context {
 		let sp = SplitPathAndQuery(req.path)
-		Context{
-			req: req
-			path: CleanPath(sp.0)
-			rawQuery: sp.1
-			params: [:]
-		}
+		BuildContext(req, CleanPath(sp.0), sp.1, [:])
 	}
 
 	/// Returns the uppercase HTTP request method (e.g. `"GET"`, `"POST"`).
-
 	pub fun Method(self) -> String {
 		NormalizeMethod(self.req.method)
 	}
 
 	/// Returns the extracted path parameter for `key`, or `""` if absent.
-
 	pub fun Param(self, key: String) -> String {
 		self.params.GetOr(key, "")
 	}
 
 	/// Returns the extracted path parameter for `key`, or `fallback` if absent.
-
 	pub fun ParamOr(self, key: String, fallback: String) -> String {
 		self.params.GetOr(key, fallback)
 	}
 
 	/// Returns `true` if path parameter `key` was captured by the matched route.
-
 	pub fun HasParam(self, key: String) -> Bool {
 		self.params.Has(key)
 	}
 
 	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `""` if absent.
-
 	pub fun Header(self, name: String) -> String {
-		LookupHeaderCI(self.req.headers, name) ?? ""
+		self.lowerHeaders.GetOr(AsciiLower(TrimAsciiSpace(name)), "")
 	}
 
 	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `fallback` if absent.
-
 	pub fun HeaderOr(self, name: String, fallback: String) -> String {
-		LookupHeaderCI(self.req.headers, name) ?? fallback
+		self.lowerHeaders.GetOr(AsciiLower(TrimAsciiSpace(name)), fallback)
 	}
 
 	/// Returns `true` if `self.req.headers` contains `name` (ASCII case-insensitive).
-
 	pub fun HasHeader(self, name: String) -> Bool {
-		HasHeaderCI(self.req.headers, name)
+		self.lowerHeaders.Has(AsciiLower(TrimAsciiSpace(name)))
+	}
+
+	fun QueryValues(self) -> Map[String, List[String]] {
+		if self.queryCache.Len() > 0 && self.queryCache[0].raw == self.rawQuery {
+			return self.queryCache[0].values
+		}
+		let parsed = BuildQueryMap(self.rawQuery)
+		let entry = QueryCache{ raw: self.rawQuery; values: parsed }
+		if self.queryCache.Len() > 0 {
+			self.queryCache.Clear()
+		}
+		self.queryCache.Push(entry)
+		parsed
 	}
 
 	/// Looks up the first query parameter matching `key` from `self.rawQuery` (decoding `+` and `%XX`), returning `""` if absent.
-
 	pub fun QueryParam(self, key: String) -> String {
-		LookupQueryFirst(self.rawQuery, key) ?? ""
+		self.QueryParamOr(key, "")
 	}
 
 	/// Looks up the first query parameter matching `key` from `self.rawQuery`, returning `fallback` if absent.
-
 	pub fun QueryParamOr(self, key: String, fallback: String) -> String {
-		LookupQueryFirst(self.rawQuery, key) ?? fallback
+		let vals = self.QueryValues().GetOr(key, [])
+		if vals.Len() > 0 {
+			vals[0]
+		} else {
+			fallback
+		}
 	}
 
 	/// Returns all decoded values associated with `key` in `self.rawQuery`.
-
 	pub fun QueryAll(self, key: String) -> List[String] {
-		LookupQueryAll(self.rawQuery, key)
+		let src = self.QueryValues().GetOr(key, [])
+		let copy: List[String] = []
+		for v in src {
+			copy.Push(v)
+		}
+		copy
 	}
 
 	/// Returns `true` if `key` appears in `self.rawQuery`.
-
 	pub fun HasQuery(self, key: String) -> Bool {
-		match LookupQueryFirst(self.rawQuery, key) {
-			.Some(_) => true
-			.None => false
-		}
+		self.QueryValues().Has(key)
 	}
 }
 
@@ -542,10 +624,16 @@ fun ConcatMiddlewares3(a: List[Middleware], b: List[Middleware], c: List[Middlew
 	out
 }
 
-fun RunChain(mws: List[Middleware], idx: I64, target: Handler, ctx: Context) -> http.Response {
-	if idx >= mws.Len() { return target(ctx) }
-	let mw = mws[idx]
-	mw(ctx, (nextCtx: Context) => RunChain(mws, idx + 1, target, nextCtx))
+fun ComposeChain(mws: List[Middleware], target: Handler) -> Handler {
+	var chain = target
+	var i = mws.Len() - 1
+	for i >= 0 {
+		let mw = mws[i]
+		let next = chain
+		chain = (ctx: Context) => mw(ctx, next)
+		i -= 1
+	}
+	chain
 }
 
 fun DefaultNotFound(ctx: Context) -> http.Response {
@@ -641,6 +729,8 @@ pub struct Router {
 	notFoundBox: List[Handler]
 	prefix: String
 	isGroup: Bool
+	staticIndex: Map[String, List[I64]]
+	dynamicRoutes: List[I64]
 }
 
 def Router {
@@ -653,6 +743,8 @@ def Router {
 			notFoundBox: [DefaultNotFound]
 			prefix: "/"
 			isGroup: false
+			staticIndex: [:]
+			dynamicRoutes: []
 		}
 	}
 
@@ -676,6 +768,8 @@ def Router {
 			notFoundBox: self.notFoundBox
 			prefix: JoinPattern(self.prefix, prefix)
 			isGroup: true
+			staticIndex: self.staticIndex
+			dynamicRoutes: self.dynamicRoutes
 		}
 	}
 
@@ -691,6 +785,8 @@ def Router {
 			notFoundBox: self.notFoundBox
 			prefix: self.prefix
 			isGroup: true
+			staticIndex: self.staticIndex
+			dynamicRoutes: self.dynamicRoutes
 		}
 	}
 
@@ -708,6 +804,7 @@ def Router {
 				segs: segs
 				middlewares: combinedMws
 				handler: rt.handler
+				chain: ComposeChain(combinedMws, rt.handler)
 			})
 		}
 	}
@@ -719,16 +816,31 @@ def Router {
 	}
 
 	fun UpsertRoute(var self, route: Route) {
+		var existing: I64 = -1
 		var i = 0
 		for i < self.routes.Len() {
 			let cur = self.routes[i]
 			if cur.method == route.method && cur.pattern == route.pattern {
-				self.routes.Set(i, route)
-				return
+				existing = i
+				break
 			}
 			i += 1
 		}
+		if existing >= 0 {
+			// Same method+pattern implies the same first path segment, so the index entry is unchanged.
+			self.routes.Set(existing, route)
+			return
+		}
+		let idx = self.routes.Len()
 		self.routes.Push(route)
+		if route.segs.Len() > 0 && route.segs[0].kind == SEG_STATIC {
+			let key = route.segs[0].text
+			let bucket = self.staticIndex.GetOr(key, [])
+			bucket.Push(idx)
+			self.staticIndex.Set(key, bucket)
+		} else {
+			self.dynamicRoutes.Push(idx)
+		}
 	}
 
 	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
@@ -744,6 +856,7 @@ def Router {
 			segs: segs
 			middlewares: mws
 			handler: handler
+			chain: ComposeChain(mws, handler)
 		})
 	}
 
@@ -801,11 +914,12 @@ def Router {
 		self.routes.Len()
 	}
 
-	fun AllowedMethodsFor(self, reqSegs: List[String]) -> String {
+	fun AllowedMethodsFor(self, reqSegs: List[String], candidates: List[I64]) -> String {
 		let allowed: Map[String, Bool] = [:]
-		for rt in self.routes {
+		for ci in candidates {
+			let rt = self.routes[ci]
 			if rt.method != "*" {
-				if let .Some(_) = MatchSegments(rt.segs, reqSegs) {
+				if MatchSegmentsFast(rt.segs, reqSegs) {
 					allowed.Set(rt.method, true)
 				}
 			}
@@ -825,6 +939,19 @@ def Router {
 		sb.Build()
 	}
 
+	fun CandidateRouteIndices(self, decodedSegs: List[String], candidates: List[I64]) {
+		if decodedSegs.Len() > 0 {
+			if let .Some(bucket) = self.staticIndex.Get(decodedSegs[0]) {
+				for idx in bucket {
+					candidates.Push(idx)
+				}
+			}
+		}
+		for idx in self.dynamicRoutes {
+			candidates.Push(idx)
+		}
+	}
+
 	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
 
 	pub fun Dispatch(self, req: http.Request) -> http.Response {
@@ -832,36 +959,34 @@ def Router {
 		let split = SplitPathAndQuery(req.path)
 		let normPath = CleanPath(split.0)
 		let rawQuery = split.1
-		let reqSegs = SplitSegments(normPath)
+		let reqSegs = DecodeSegments(SplitSegments(normPath))
+
+		let candidates: List[I64] = []
+		self.CandidateRouteIndices(reqSegs, candidates)
 
 		var bestIdx: I64 = -1
-		var bestParams: Map[String, String] = [:]
-		var i = 0
-		for i < self.routes.Len() {
+		var bestSegs: List[PatSeg] = []
+		for i in candidates {
 			let rt = self.routes[i]
 			let mRank = MethodMatchRank(rt.method, reqMethod)
-			if mRank > 0 {
-				if let .Some(params) = MatchSegments(rt.segs, reqSegs) {
-					if bestIdx < 0 {
+			if mRank > 0 && MatchSegmentsFast(rt.segs, reqSegs) {
+				if bestIdx < 0 {
+					bestIdx = i
+					bestSegs = rt.segs
+				} else {
+					let spec = CompareSpecificity(rt.segs, bestSegs, reqSegs.Len())
+					if spec > 0 {
 						bestIdx = i
-						bestParams = params
-					} else {
-						let prev = self.routes[bestIdx]
-						let spec = CompareSpecificity(rt.segs, prev.segs, reqSegs.Len())
-						if spec > 0 {
+						bestSegs = rt.segs
+					} else if spec == 0 {
+						let prevMRank = MethodMatchRank(self.routes[bestIdx].method, reqMethod)
+						if mRank > prevMRank {
 							bestIdx = i
-							bestParams = params
-						} else if spec == 0 {
-							let prevMRank = MethodMatchRank(prev.method, reqMethod)
-							if mRank > prevMRank {
-								bestIdx = i
-								bestParams = params
-							}
+							bestSegs = rt.segs
 						}
 					}
 				}
 			}
-			i += 1
 		}
 
 		var target: Handler = self.notFoundBox[0]
@@ -869,16 +994,10 @@ def Router {
 
 		if bestIdx >= 0 {
 			let matched = self.routes[bestIdx]
-			initialParams = bestParams
-			let routeMws = matched.middlewares
-			let routeHandler = matched.handler
-			if routeMws.Len() == 0 {
-				target = routeHandler
-			} else {
-				target = (innerCtx: Context) => RunChain(routeMws, 0, routeHandler, innerCtx)
-			}
+			initialParams = BuildParams(bestSegs, reqSegs)
+			target = matched.chain
 		} else {
-			let allow = self.AllowedMethodsFor(reqSegs)
+			let allow = self.AllowedMethodsFor(reqSegs, candidates)
 			if allow != "" {
 				target = (unusedCtx: Context) => {
 					_ = unusedCtx
@@ -887,13 +1006,9 @@ def Router {
 			}
 		}
 
-		let ctx = Context{
-			req: req
-			path: normPath
-			rawQuery: rawQuery
-			params: initialParams
-		}
-		var resp = RunChain(self.middlewares, 0, target, ctx)
+		let ctx = BuildContext(req, normPath, rawQuery, initialParams)
+		let chain = ComposeChain(self.middlewares, target)
+		var resp = chain(ctx)
 		if reqMethod == "HEAD" {
 			resp = FinalizeHeadResponse(resp)
 		}
