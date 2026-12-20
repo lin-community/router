@@ -1,6 +1,6 @@
 [package]
 name = "router"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.19.1"
 entry = "src"
 description = "Lightweight, zero-dependency HTTP router and middleware chain for Lin std.http."
