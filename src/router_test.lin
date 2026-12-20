@@ -371,6 +371,83 @@ fun TestIndexUpsertGroupMountAndQueryCache(t: ^testing.Test) {
 	t.Assert(mutated.HasQuery("c"), "expected c query param")
 }
 
+@Test
+fun TestContextStructLiteralDefaults(t: ^testing.Test) {
+	let req = MakeReqWithHeaders("GET", "/legacy?x=7", ["X-Legacy": "yes"], "")
+	let params: Map[String, String] = ["id": "9"]
+	let ctx = Context{
+		req: req
+		path: "/legacy"
+		rawQuery: "x=7"
+		params: params
+	}
+	t.Equal(ctx.Header("X-Legacy"), "yes")
+	t.Equal(ctx.HeaderOr("X-Missing", "fallback"), "fallback")
+	t.Assert(ctx.HasHeader("x-legacy"), "expected case-insensitive header lookup on literal Context")
+	t.Equal(ctx.QueryParam("x"), "7")
+	t.Equal(ctx.Param("id"), "9")
+}
+
+@Test
+fun TestMiddlewareChainCacheInvalidationAndHotPath(t: ^testing.Test) {
+	var r = Router.New()
+	r.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-M1", "1")
+		resp
+	})
+	r.Get("/cached", (_ctx: Context) => http.Response.Ok("v1"))
+	t.Equal(r.Dispatch(MakeReq("GET", "/cached")).body, "v1")
+	t.Equal(r.Dispatch(MakeReq("GET", "/cached")).headers.GetOr("X-M1", ""), "1")
+
+	// Cached route chain must be rebuilt when a new router-level middleware is appended.
+	r.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-M2", "2")
+		resp
+	})
+	let afterUse = r.Dispatch(MakeReq("GET", "/cached"))
+	t.Equal(afterUse.body, "v1")
+	t.Equal(afterUse.headers.GetOr("X-M1", ""), "1")
+	t.Equal(afterUse.headers.GetOr("X-M2", ""), "2")
+
+	// Replacing the route (UpsertRoute) must replace the cached chain too.
+	r.Get("/cached", (_ctx: Context) => http.Response.Ok("v2"))
+	let afterReplace = r.Dispatch(MakeReq("GET", "/cached"))
+	t.Equal(afterReplace.body, "v2")
+	t.Equal(afterReplace.headers.GetOr("X-M1", ""), "1")
+	t.Equal(afterReplace.headers.GetOr("X-M2", ""), "2")
+
+	// Group/Mount route additions share the route table and preserve middleware wrapping.
+	var group = r.WithPrefix("/g")
+	group.Get("/new", (_ctx: Context) => http.Response.Ok("group"))
+	r.Mount("/m", group)
+	let groupResp = r.Dispatch(MakeReq("GET", "/g/new"))
+	t.Equal(groupResp.body, "group")
+	t.Equal(groupResp.headers.GetOr("X-M1", ""), "1")
+
+	// Cached not-found chain must refresh on SetNotFound.
+	let nf1 = r.Dispatch(MakeReq("GET", "/missing"))
+	t.Equal(nf1.status, 404)
+	t.Equal(nf1.headers.GetOr("X-M1", ""), "1")
+	r.SetNotFound((_ctx: Context) => http.Response.New(410, "Gone", "custom-404"))
+	let nf2 = r.Dispatch(MakeReq("GET", "/missing"))
+	t.Equal(nf2.status, 410)
+	t.Equal(nf2.body, "custom-404")
+	t.Equal(nf2.headers.GetOr("X-M1", ""), "1")
+
+	// Repeated dispatch on cached chains stays stable.
+	var i: I64 = 0
+	for i < 500 {
+		let resp = r.Dispatch(MakeReq("GET", "/cached"))
+		if resp.body != "v2" || resp.headers.GetOr("X-M2", "") != "2" {
+			t.Fail("unexpected cached dispatch result at iteration " + I64ToString(i))
+			break
+		}
+		i += 1
+	}
+}
+
 @Bench
 fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
 	var r = Router.New()
@@ -393,6 +470,24 @@ fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
 	var r = Router.New()
 	r.Get("/users/:id/posts/:post", (ctx: Context) => http.Response.Ok(ctx.Param("id") + ":" + ctx.Param("post")))
 	let req = MakeReq("GET", "/users/alice%20smith/posts/42?x=1&y=2")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.body.Len())
+	})
+}
+
+@Bench
+fun BenchRouterDispatchCachedMiddlewareChain(b: ^testing.Bench) {
+	var r = Router.New()
+	r.Use((ctx: Context, next: Handler) => next(ctx))
+	r.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-Bench", "1")
+		resp
+	})
+	r.Use((ctx: Context, next: Handler) => next(ctx))
+	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
+	let req = MakeReq("GET", "/users/12345?tag=lin")
 	b.Iter(() => {
 		let resp = r.Dispatch(req)
 		b.Keep(resp.body.Len())

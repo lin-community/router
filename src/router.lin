@@ -25,6 +25,14 @@ struct Route {
 	middlewares: List[Middleware]
 	handler: Handler
 	chain: Handler
+	cachedMwLen: I64
+	cachedChain: Handler
+}
+
+struct NotFoundEntry {
+	handler: Handler
+	cachedMwLen: I64
+	cachedChain: Handler
 }
 
 fun HexVal(b: U8) -> I64 {
@@ -491,8 +499,8 @@ pub struct Context {
 	pub path: String
 	pub rawQuery: String
 	pub params: Map[String, String]
-	lowerHeaders: Map[String, String]
-	queryCache: List[QueryCache]
+	lowerHeaders: Map[String, String] = [:]
+	queryCache: List[QueryCache] = []
 }
 
 fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
@@ -543,19 +551,26 @@ def Context {
 		self.params.Has(key)
 	}
 
+	fun EffectiveLowerHeaders(self) -> Map[String, String] {
+		if self.lowerHeaders.Len() == 0 && self.req.headers.Len() > 0 {
+			return BuildLowerHeaders(self.req.headers)
+		}
+		self.lowerHeaders
+	}
+
 	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `""` if absent.
 	pub fun Header(self, name: String) -> String {
-		self.lowerHeaders.GetOr(AsciiLower(TrimAsciiSpace(name)), "")
+		self.EffectiveLowerHeaders().GetOr(AsciiLower(TrimAsciiSpace(name)), "")
 	}
 
 	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `fallback` if absent.
 	pub fun HeaderOr(self, name: String, fallback: String) -> String {
-		self.lowerHeaders.GetOr(AsciiLower(TrimAsciiSpace(name)), fallback)
+		self.EffectiveLowerHeaders().GetOr(AsciiLower(TrimAsciiSpace(name)), fallback)
 	}
 
 	/// Returns `true` if `self.req.headers` contains `name` (ASCII case-insensitive).
 	pub fun HasHeader(self, name: String) -> Bool {
-		self.lowerHeaders.Has(AsciiLower(TrimAsciiSpace(name)))
+		self.EffectiveLowerHeaders().Has(AsciiLower(TrimAsciiSpace(name)))
 	}
 
 	fun QueryValues(self) -> Map[String, List[String]] {
@@ -726,7 +741,7 @@ pub struct Router {
 	routes: List[Route]
 	middlewares: List[Middleware]
 	groupMiddlewares: List[Middleware]
-	notFoundBox: List[Handler]
+	notFoundBox: List[NotFoundEntry]
 	prefix: String
 	isGroup: Bool
 	staticIndex: Map[String, List[I64]]
@@ -740,7 +755,11 @@ def Router {
 			routes: []
 			middlewares: []
 			groupMiddlewares: []
-			notFoundBox: [DefaultNotFound]
+			notFoundBox: [NotFoundEntry{
+			handler: DefaultNotFound
+			cachedMwLen: -1
+			cachedChain: DefaultNotFound
+		}]
 			prefix: "/"
 			isGroup: false
 			staticIndex: [:]
@@ -805,6 +824,8 @@ def Router {
 				middlewares: combinedMws
 				handler: rt.handler
 				chain: ComposeChain(combinedMws, rt.handler)
+				cachedMwLen: -1
+				cachedChain: rt.handler
 			})
 		}
 	}
@@ -812,7 +833,7 @@ def Router {
 	/// Replaces the fallback `404 Not Found` handler invoked when no route matches the request path.
 
 	pub fun SetNotFound(var self, handler: (Context) -> http.Response) {
-		self.notFoundBox.Set(0, handler)
+		self.notFoundBox.Set(0, NotFoundEntry{ handler: handler; cachedMwLen: -1; cachedChain: handler })
 	}
 
 	fun UpsertRoute(var self, route: Route) {
@@ -857,6 +878,8 @@ def Router {
 			middlewares: mws
 			handler: handler
 			chain: ComposeChain(mws, handler)
+			cachedMwLen: -1
+			cachedChain: handler
 		})
 	}
 
@@ -989,25 +1012,53 @@ def Router {
 			}
 		}
 
-		var target: Handler = self.notFoundBox[0]
+		let mwsLen = self.middlewares.Len()
 		var initialParams: Map[String, String] = [:]
+		var methodNotAllowed = false
+		var allowMethods = ""
 
 		if bestIdx >= 0 {
 			let matched = self.routes[bestIdx]
 			initialParams = BuildParams(bestSegs, reqSegs)
-			target = matched.chain
 		} else {
-			let allow = self.AllowedMethodsFor(reqSegs, candidates)
-			if allow != "" {
-				target = (unusedCtx: Context) => {
-					_ = unusedCtx
-					MethodNotAllowedResponse(allow)
-				}
+			allowMethods = self.AllowedMethodsFor(reqSegs, candidates)
+			if allowMethods != "" {
+				methodNotAllowed = true
+			}
+		}
+
+		// Cache the router-level middleware chain per route / not-found entry; invalidated when
+		// the middleware count changes or the route entry is replaced (UpsertRoute / Mount / Group).
+		let chain = if bestIdx >= 0 {
+			let matched = self.routes[bestIdx]
+			if matched.cachedMwLen != mwsLen {
+				let composed = ComposeChain(self.middlewares, matched.chain)
+				var updated = matched
+				updated.cachedMwLen = mwsLen
+				updated.cachedChain = composed
+				self.routes.Set(bestIdx, updated)
+				composed
+			} else {
+				matched.cachedChain
+			}
+		} else if methodNotAllowed {
+			let fallback = (unusedCtx: Context) => {
+				_ = unusedCtx
+				MethodNotAllowedResponse(allowMethods)
+			}
+			ComposeChain(self.middlewares, fallback)
+		} else {
+			let nf = self.notFoundBox[0]
+			if nf.cachedMwLen != mwsLen {
+				let composed = ComposeChain(self.middlewares, nf.handler)
+				self.notFoundBox.Set(0, NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed })
+				composed
+			} else {
+				nf.cachedChain
 			}
 		}
 
 		let ctx = BuildContext(req, normPath, rawQuery, initialParams)
-		let chain = ComposeChain(self.middlewares, target)
 		var resp = chain(ctx)
 		if reqMethod == "HEAD" {
 			resp = FinalizeHeadResponse(resp)
