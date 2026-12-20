@@ -436,6 +436,21 @@ fun TestMiddlewareChainCacheInvalidationAndHotPath(t: ^testing.Test) {
 	t.Equal(nf2.body, "custom-404")
 	t.Equal(nf2.headers.GetOr("X-M1", ""), "1")
 
+	// Cached 405 chain serves Allow headers and is rebuilt when router middlewares change.
+	let notAllowed1 = r.Dispatch(MakeReq("DELETE", "/cached"))
+	t.Equal(notAllowed1.status, 405)
+	t.Equal(notAllowed1.headers.GetOr("Allow", ""), "GET")
+	t.Equal(notAllowed1.headers.GetOr("X-M2", ""), "2")
+	r.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-M3", "3")
+		resp
+	})
+	let notAllowed2 = r.Dispatch(MakeReq("DELETE", "/cached"))
+	t.Equal(notAllowed2.status, 405)
+	t.Equal(notAllowed2.headers.GetOr("Allow", ""), "GET")
+	t.Equal(notAllowed2.headers.GetOr("X-M3", ""), "3")
+
 	// Repeated dispatch on cached chains stays stable.
 	var i: I64 = 0
 	for i < 500 {

@@ -501,6 +501,7 @@ pub struct Context {
 	pub params: Map[String, String]
 	lowerHeaders: Map[String, String] = [:]
 	queryCache: List[QueryCache] = []
+	internalAllow: String = ""
 }
 
 fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
@@ -662,6 +663,10 @@ fun MethodNotAllowedResponse(allow: String) -> http.Response {
 	resp
 }
 
+fun MethodNotAllowedFromContext(ctx: Context) -> http.Response {
+	MethodNotAllowedResponse(ctx.internalAllow)
+}
+
 fun FinalizeHeadResponse(resp: http.Response) -> http.Response {
 	var out = resp
 	let noBodyStatus = out.status == 204 || out.status == 304 || out.status >= 100 && out.status < 200
@@ -746,6 +751,7 @@ pub struct Router {
 	isGroup: Bool
 	staticIndex: Map[String, List[I64]]
 	dynamicRoutes: List[I64]
+	notAllowedCache: List[NotFoundEntry] = []
 }
 
 def Router {
@@ -1042,11 +1048,23 @@ def Router {
 				matched.cachedChain
 			}
 		} else if methodNotAllowed {
-			let fallback = (unusedCtx: Context) => {
-				_ = unusedCtx
-				MethodNotAllowedResponse(allowMethods)
+			let cache = self.notAllowedCache
+			if cache.Len() > 0 && cache[0].cachedMwLen == mwsLen {
+				cache[0].cachedChain
+			} else {
+				let composed = ComposeChain(self.middlewares, MethodNotAllowedFromContext)
+				let entry = NotFoundEntry{
+					handler: MethodNotAllowedFromContext
+					cachedMwLen: mwsLen
+					cachedChain: composed
+				}
+				if cache.Len() > 0 {
+					cache.Set(0, entry)
+				} else {
+					cache.Push(entry)
+				}
+				composed
 			}
-			ComposeChain(self.middlewares, fallback)
 		} else {
 			let nf = self.notFoundBox[0]
 			if nf.cachedMwLen != mwsLen {
@@ -1058,7 +1076,10 @@ def Router {
 			}
 		}
 
-		let ctx = BuildContext(req, normPath, rawQuery, initialParams)
+		var ctx = BuildContext(req, normPath, rawQuery, initialParams)
+		if methodNotAllowed {
+			ctx.internalAllow = allowMethods
+		}
 		var resp = chain(ctx)
 		if reqMethod == "HEAD" {
 			resp = FinalizeHeadResponse(resp)
