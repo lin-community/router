@@ -731,6 +731,16 @@ fun TestConcurrentDispatchWithRouteRegistration(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestMountSelfSnapshotsRoutes(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/ping", (_ctx: Context) => http.Response.Ok("pong"))
+	r.Mount("/sub", r)
+	t.Equal(r.RouteCount(), 2)
+	t.Equal(r.Dispatch(MakeReq("GET", "/ping")).body, "pong")
+	t.Equal(r.Dispatch(MakeReq("GET", "/sub/ping")).body, "pong")
+}
+
 @Bench
 fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
 	var r = Router.New()

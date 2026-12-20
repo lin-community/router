@@ -819,11 +819,14 @@ def Router {
 	/// Appends a middleware to this router (or to this `WithPrefix` / `WithMiddleware` group scope).
 
 	pub fun Use(var self, mw: Middleware) {
-		if self.isGroup {
-			self.groupMiddlewares.Push(mw)
-		} else {
-			self.middlewares.Push(mw)
-		}
+		let s = self
+		s.cacheMu.With((_) => {
+			if s.isGroup {
+				s.groupMiddlewares.Push(mw)
+			} else {
+				s.middlewares.Push(mw)
+			}
+		})
 	}
 
 	/// Returns a scoped `Router` view sharing this router's route table under `prefix`, isolating group middlewares.
@@ -866,7 +869,12 @@ def Router {
 
 	pub fun Mount(var self, prefix: String, sub: Router) {
 		let basePrefix = JoinPattern(self.prefix, prefix)
+		// Snapshot the source routes so mounting a router into itself terminates.
+		let subRoutes: List[Route] = []
 		for rt in sub.routes {
+			subRoutes.Push(rt)
+		}
+		for rt in subRoutes {
 			let fullPattern = JoinPattern(basePrefix, rt.pattern)
 			let segs = ParsePattern(fullPattern)
 			let combinedMws = ConcatMiddlewares3(self.groupMiddlewares, sub.middlewares, rt.middlewares)
