@@ -43,12 +43,28 @@ struct CachedRouteMatch {
 
 struct PathCacheEntry {
 	normPath: String
-	rawQuery: String
 	reqSegs: List[String]
 	matches: Map[String, CachedRouteMatch]
 }
 
+/// Snapshot of the routing decision for one request, computed under the router cache lock.
+struct DispatchPlan {
+	normPath: String
+	rawQuery: String
+	initialParams: Map[String, String]
+	methodNotAllowed: Bool
+	allowMethods: String
+	chain: Handler
+}
+
+struct DispatchPlanBox {
+	val: DispatchPlan
+	panicked: Bool
+	panicMsg: String
+}
+
 const MAX_PATH_CACHE: I64 = 256
+const MAX_MATCHES_PER_PATH: I64 = 16
 
 fun ClearPathCache(cache: Map[String, PathCacheEntry]) {
 	if cache.Len() == 0 { return }
@@ -776,6 +792,7 @@ pub struct Router {
 	dynamicRoutes: List[I64]
 	notAllowedCache: List[NotFoundEntry] = []
 	pathCache: Map[String, PathCacheEntry] = [:]
+	cacheMu: Mutex[Bool]
 }
 
 def Router {
@@ -795,6 +812,7 @@ def Router {
 			staticIndex: [:]
 			dynamicRoutes: []
 			pathCache: [:]
+			cacheMu: Mutex[Bool].New(false)
 		}
 	}
 
@@ -821,6 +839,7 @@ def Router {
 			staticIndex: self.staticIndex
 			dynamicRoutes: self.dynamicRoutes
 			pathCache: self.pathCache
+			cacheMu: self.cacheMu
 		}
 	}
 
@@ -839,6 +858,7 @@ def Router {
 			staticIndex: self.staticIndex
 			dynamicRoutes: self.dynamicRoutes
 			pathCache: self.pathCache
+			cacheMu: self.cacheMu
 		}
 	}
 
@@ -866,36 +886,42 @@ def Router {
 	/// Replaces the fallback `404 Not Found` handler invoked when no route matches the request path.
 
 	pub fun SetNotFound(var self, handler: (Context) -> http.Response) {
-		self.notFoundBox.Set(0, NotFoundEntry{ handler: handler; cachedMwLen: -1; cachedChain: handler })
+		let s = self
+		s.cacheMu.With((_) => { s.notFoundBox.Set(0, NotFoundEntry{ handler: handler; cachedMwLen: -1; cachedChain: handler }) })
 	}
 
 	fun UpsertRoute(var self, route: Route) {
-		ClearPathCache(self.pathCache)
-		var existing: I64 = -1
-		var i = 0
-		for i < self.routes.Len() {
-			let cur = self.routes[i]
-			if cur.method == route.method && cur.pattern == route.pattern {
-				existing = i
-				break
+		// Route table mutations share the cache lock with `Dispatch`: clearing `pathCache` and
+		// updating the route/index tables must be atomic with respect to concurrent matching.
+		let s = self
+		s.cacheMu.With((_) => {
+			ClearPathCache(s.pathCache)
+			var existing: I64 = -1
+			var i = 0
+			for i < s.routes.Len() {
+				let cur = s.routes[i]
+				if cur.method == route.method && cur.pattern == route.pattern {
+					existing = i
+					break
+				}
+				i += 1
 			}
-			i += 1
-		}
-		if existing >= 0 {
-			// Same method+pattern implies the same first path segment, so the index entry is unchanged.
-			self.routes.Set(existing, route)
-			return
-		}
-		let idx = self.routes.Len()
-		self.routes.Push(route)
-		if route.segs.Len() > 0 && route.segs[0].kind == SEG_STATIC {
-			let key = route.segs[0].text
-			let bucket = self.staticIndex.GetOr(key, [])
-			bucket.Push(idx)
-			self.staticIndex.Set(key, bucket)
-		} else {
-			self.dynamicRoutes.Push(idx)
-		}
+			if existing >= 0 {
+				// Same method+pattern implies the same first path segment, so the index entry is unchanged.
+				s.routes.Set(existing, route)
+			} else {
+				let idx = s.routes.Len()
+				s.routes.Push(route)
+				if route.segs.Len() > 0 && route.segs[0].kind == SEG_STATIC {
+					let key = route.segs[0].text
+					let bucket = s.staticIndex.GetOr(key, [])
+					bucket.Push(idx)
+					s.staticIndex.Set(key, bucket)
+				} else {
+					s.dynamicRoutes.Push(idx)
+				}
+			}
+		})
 	}
 
 	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
@@ -1049,40 +1075,34 @@ def Router {
 		}
 	}
 
-	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+	/// Computes the routing decision for `req` while the router cache lock is held.
 
-	pub fun Dispatch(self, req: http.Request) -> http.Response {
-		let reqMethod = NormalizeMethod(req.method)
-		var entry = PathCacheEntry{
-			normPath: "/"
-			rawQuery: ""
-			reqSegs: []
-			matches: [:]
-		}
-		if let .Some(cachedPath) = self.pathCache.Get(req.path) {
-			entry = cachedPath
-		} else {
-			let split = SplitPathAndQuery(req.path)
-			let normPath = CleanPath(split.0)
-			let rawSegs = SplitSegments(normPath)
-			// Skip per-segment unescape allocations when the normalized path contains no `%`.
-			let reqSegs = if IndexOfByte(normPath, b'%') < 0 { rawSegs } else { DecodeSegments(rawSegs) }
-			entry = PathCacheEntry{
-				normPath: normPath
-				rawQuery: split.1
-				reqSegs: reqSegs
-				matches: [:]
+	fun ComputeDispatchPlan(self, req: http.Request, reqMethod: String) -> DispatchPlan {
+		let split = SplitPathAndQuery(req.path)
+		let cacheKey = split.0
+		let entry = match self.pathCache.Get(cacheKey) {
+			.Some(cachedPath) => cachedPath
+			.None => {
+				let normPath = CleanPath(split.0)
+				let rawSegs = SplitSegments(normPath)
+				// Skip per-segment unescape allocations when the normalized path contains no `%`.
+				let reqSegs = if IndexOfByte(normPath, b'%') < 0 { rawSegs } else { DecodeSegments(rawSegs) }
+				let fresh = PathCacheEntry{ normPath: normPath; reqSegs: reqSegs; matches: [:] }
+				if self.pathCache.Len() >= MAX_PATH_CACHE {
+					ClearPathCache(self.pathCache)
+				}
+				self.pathCache.Set(cacheKey, fresh)
+				fresh
 			}
-			if self.pathCache.Len() >= MAX_PATH_CACHE {
-				ClearPathCache(self.pathCache)
-			}
-			self.pathCache.Set(req.path, entry)
 		}
 		let matched = if let .Some(cachedMatch) = entry.matches.Get(reqMethod) {
 			cachedMatch
 		} else {
 			let computed = self.MatchRequest(entry.reqSegs, reqMethod)
-			entry.matches.Set(reqMethod, computed)
+			// Bound the per-path method cache so arbitrary method names cannot grow it without limit.
+			if entry.matches.Len() < MAX_MATCHES_PER_PATH {
+				entry.matches.Set(reqMethod, computed)
+			}
 			computed
 		}
 
@@ -1139,11 +1159,58 @@ def Router {
 			}
 		}
 
-		var ctx = BuildContext(req, entry.normPath, entry.rawQuery, initialParams)
-		if methodNotAllowed {
-			ctx.internalAllow = allowMethods
+		DispatchPlan{
+			normPath: entry.normPath
+			rawQuery: split.1
+			initialParams: initialParams
+			methodNotAllowed: methodNotAllowed
+			allowMethods: allowMethods
+			chain: chain
 		}
-		var resp = chain(ctx)
+	}
+
+	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+
+	pub fun Dispatch(self, req: http.Request) -> http.Response {
+		let reqMethod = NormalizeMethod(req.method)
+		let planBox = box DispatchPlanBox{
+			val: DispatchPlan{
+			normPath: "/"
+			rawQuery: ""
+			initialParams: [:]
+			methodNotAllowed: false
+			allowMethods: ""
+			chain: DefaultNotFound
+		}
+			panicked: false
+			panicMsg: ""
+		}
+		// Cache reads/writes are serialized because `std.http.Serve` dispatches each connection
+		// on its own spawned task; user handlers run outside the lock.
+		self.cacheMu.With((_) => {
+			// `Mutex.With` does not unlock on panic unwind, so catch any unexpected panic
+			// while holding the lock and rethrow it after the lock is released.
+			match recover {
+				planBox.val = self.ComputeDispatchPlan(req, reqMethod)
+			} {
+				.Ok(_) => {
+					planBox.panicked = false
+				}
+				.Err(msg) => {
+					planBox.panicked = true
+					planBox.panicMsg = msg
+				}
+			}
+		})
+		if planBox.panicked {
+			panic planBox.panicMsg
+		}
+		let plan = planBox.val
+		var ctx = BuildContext(req, plan.normPath, plan.rawQuery, plan.initialParams)
+		if plan.methodNotAllowed {
+			ctx.internalAllow = plan.allowMethods
+		}
+		var resp = plan.chain(ctx)
 		if reqMethod == "HEAD" {
 			resp = FinalizeHeadResponse(resp)
 		}
