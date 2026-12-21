@@ -389,6 +389,24 @@ fun TestContextStructLiteralDefaults(t: ^testing.Test) {
 }
 
 @Test
+fun TestEmptyRequestHeadersMiddlewareMixedCaseLookup(t: ^testing.Test) {
+	var r = Router.New()
+	r.Use((ctx: Context, next: Handler) => {
+		ctx.req.headers.Set("X-Request-Id", "req-42")
+		next(ctx)
+	})
+	r.Get("/empty", (ctx: Context) => http.Response.Ok(ctx.Header("x-request-id")))
+	let emptyResp = r.Dispatch(MakeReq("GET", "/empty"))
+	t.Equal(emptyResp.body, "req-42")
+
+	// Existing behavior: non-empty mixed-case request headers are normalized case-insensitively.
+	var r2 = Router.New()
+	r2.Get("/mixed", (ctx: Context) => { http.Response.Ok(ctx.Header("x-request-id") + "|" + ctx.HeaderOr("X-Request-Id", "none")) })
+	let mixedResp = r2.Dispatch(MakeReqWithHeaders("GET", "/mixed", ["X-Request-Id": "existing-7"], ""))
+	t.Equal(mixedResp.body, "existing-7|existing-7")
+}
+
+@Test
 fun TestMiddlewareChainCacheInvalidationAndHotPath(t: ^testing.Test) {
 	var r = Router.New()
 	r.Use((ctx: Context, next: Handler) => {

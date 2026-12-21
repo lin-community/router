@@ -786,7 +786,12 @@ pub struct Context {
 }
 
 fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
-	if headers.Len() == 0 { return headers }
+	if headers.Len() == 0 {
+		// Never alias the caller's map: middleware may populate `ctx.req.headers` later with
+		// mixed-case keys, and EffectiveLowerHeaders needs an empty cache to rebuild lazily.
+		let empty: Map[String, String] = [:]
+		return empty
+	}
 	let out: Map[String, String] = [:]
 	for k, v in headers {
 		out.Set(AsciiLower(TrimAsciiSpace(k)), v)
