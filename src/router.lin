@@ -54,6 +54,7 @@ struct DispatchPlan {
 	initialParams: Map[String, String]
 	methodNotAllowed: Bool
 	allowMethods: String
+	badRequest: Bool = false
 	chain: Handler
 }
 
@@ -187,6 +188,84 @@ fun NormalizeMethod(method: String) -> String {
 	let m = AsciiUpper(TrimAsciiSpace(method))
 	if m == "ANY" { return "*" }
 	m
+}
+
+fun PathUnescapeStrict(s: String) -> String ! String {
+	let n = s.Len()
+	var hasPct = false
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'/' || b == b'\\' {
+			return .Err("invalid character in path segment")
+		}
+		if b == b'%' {
+			hasPct = true
+		}
+		i += 1
+	}
+	if !hasPct { return .Ok(s) }
+	let sb = StringBuilder.New()
+	var j = 0
+	for j < n {
+		let b = s.ByteAt(j)
+		if b == b'%' {
+			if j + 2 >= n { return .Err("incomplete percent-encoding in path") }
+			let hi = HexVal(s.ByteAt(j + 1))
+			let lo = HexVal(s.ByteAt(j + 2))
+			if hi < 0 || lo < 0 { return .Err("invalid percent-encoding in path") }
+			let dec = (hi << 4 | lo) as U8
+			if dec < 0x20 as U8 || dec == 0x7F as U8 || dec == b'/' || dec == b'\\' {
+				return .Err("forbidden percent-encoded character in path")
+			}
+			sb.AppendByte(dec)
+			j += 3
+		} else {
+			sb.AppendByte(b)
+			j += 1
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! String {
+	let rawStack: List[String] = []
+	let decodedStack: List[String] = []
+	var i = 0
+	let n = rawPath.Len()
+	for i < n {
+		for i < n && rawPath.ByteAt(i) == b'/' {
+			i += 1
+		}
+		if i >= n { break }
+		var j = i
+		for j < n && rawPath.ByteAt(j) != b'/' {
+			j += 1
+		}
+		let seg = rawPath.Slice(i, j)
+		if seg == "." {
+		} else if seg == ".." {
+			if rawStack.Len() > 0 {
+				_ = rawStack.Pop()
+				_ = decodedStack.Pop()
+			}
+		} else {
+			let decoded = try PathUnescapeStrict(seg)
+			if decoded == "." || decoded == ".." {
+				return .Err("encoded dot segment in path")
+			}
+			rawStack.Push(seg)
+			decodedStack.Push(decoded)
+		}
+		i = j
+	}
+	if rawStack.Len() == 0 { return .Ok(.("/", decodedStack)) }
+	let sb = StringBuilder.New()
+	for seg in rawStack {
+		sb.AppendByte(b'/')
+		sb.Append(seg)
+	}
+	.Ok(.(sb.Build(), decodedStack))
 }
 
 fun PathUnescapeLossy(s: String) -> String {
@@ -328,12 +407,16 @@ fun ParsePattern(normPattern: String) -> List[PatSeg] {
 	segs
 }
 
-fun DecodeSegments(rawSegs: List[String]) -> List[String] {
+fun DecodeSegmentsStrict(rawSegs: List[String]) -> List[String] ! String {
 	let out: List[String] = []
 	for s in rawSegs {
-		out.Push(PathUnescapeLossy(s))
+		let decoded = try PathUnescapeStrict(s)
+		if decoded == "." || decoded == ".." {
+			return .Err("encoded dot segment in path")
+		}
+		out.Push(decoded)
 	}
-	out
+	.Ok(out)
 }
 
 fun MatchSegmentsFast(patSegs: List[PatSeg], reqSegs: List[String]) -> Bool {
@@ -408,7 +491,10 @@ fun BuildParams(patSegs: List[PatSeg], reqSegs: List[String]) -> Map[String, Str
 }
 
 fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, String] {
-	let decoded = DecodeSegments(reqSegs)
+	let decoded = match DecodeSegmentsStrict(reqSegs) {
+		.Ok(d) => d
+		.Err(_) => return .None
+	}
 	if !MatchSegmentsFast(patSegs, decoded) { return .None }
 	.Some(BuildParams(patSegs, decoded))
 }
@@ -694,6 +780,10 @@ fun ComposeChain(mws: List[Middleware], target: Handler) -> Handler {
 fun DefaultNotFound(ctx: Context) -> http.Response {
 	_ = ctx
 	http.Response.NotFound("404 Not Found")
+}
+
+fun BadRequestResponse() -> http.Response {
+	http.Response.New(400, "Bad Request", "400 Bad Request")
 }
 
 fun MethodNotAllowedResponse(allow: String) -> http.Response {
@@ -1091,11 +1181,21 @@ def Router {
 		let entry = match self.pathCache.Get(cacheKey) {
 			.Some(cachedPath) => cachedPath
 			.None => {
-				let normPath = CleanPath(split.0)
-				let rawSegs = SplitSegments(normPath)
-				// Skip per-segment unescape allocations when the normalized path contains no `%`.
-				let reqSegs = if IndexOfByte(normPath, b'%') < 0 { rawSegs } else { DecodeSegments(rawSegs) }
-				let fresh = PathCacheEntry{ normPath: normPath; reqSegs: reqSegs; matches: [:] }
+				let parsed = match NormalizeAndDecodePath(split.0) {
+					.Ok(v) => v
+					.Err(_) => {
+						return DispatchPlan{
+							normPath: "/"
+							rawQuery: split.1
+							initialParams: [:]
+							methodNotAllowed: false
+							allowMethods: ""
+							badRequest: true
+							chain: DefaultNotFound
+						}
+					}
+				}
+				let fresh = PathCacheEntry{ normPath: parsed.0; reqSegs: parsed.1; matches: [:] }
 				if self.pathCache.Len() >= MAX_PATH_CACHE {
 					ClearPathCache(self.pathCache)
 				}
@@ -1214,11 +1314,15 @@ def Router {
 			panic planBox.panicMsg
 		}
 		let plan = planBox.val
-		var ctx = BuildContext(req, plan.normPath, plan.rawQuery, plan.initialParams)
-		if plan.methodNotAllowed {
-			ctx.internalAllow = plan.allowMethods
+		var resp = if plan.badRequest {
+			BadRequestResponse()
+		} else {
+			var ctx = BuildContext(req, plan.normPath, plan.rawQuery, plan.initialParams)
+			if plan.methodNotAllowed {
+				ctx.internalAllow = plan.allowMethods
+			}
+			plan.chain(ctx)
 		}
-		var resp = plan.chain(ctx)
 		if reqMethod == "HEAD" {
 			resp = FinalizeHeadResponse(resp)
 		}

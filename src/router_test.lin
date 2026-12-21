@@ -481,13 +481,14 @@ fun TestPathCacheEncodedStaticDynamicMixedAndInvalidation(t: ^testing.Test) {
 	t.Equal(r.Dispatch(MakeReq("GET", "/encoded/hello world")).body, "enc:/encoded/hello world")
 	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%20b")).body, "file:a b")
 	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%20b")).body, "file:a b")
-	// Percent-encoded slash stays inside one segment instead of splitting the path.
-	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
-	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
-	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb/meta")).body, "meta:a/b")
-	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb/meta")).body, "meta:a/b")
-	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Fd")).body, "tree:a b/c/d")
-	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Fd")).body, "tree:a b/c/d")
+	// Valid percent-encoded characters decode cleanly across cached lookups; encoded slashes are rejected.
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Bb")).body, "file:a+b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Bb")).body, "file:a+b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Bb/meta")).body, "meta:a+b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Bb/meta")).body, "meta:a+b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Bd")).body, "tree:a b/c+d")
+	t.Equal(r.Dispatch(MakeReq("GET", "/tree/a%20b/c%2Bd")).body, "tree:a b/c+d")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).status, 400)
 
 	// HEAD fallback and 405 Allow stay correct on cached path entries.
 	let head = r.Dispatch(MakeReq("HEAD", "/files/a%20b"))
@@ -550,7 +551,43 @@ fun TestPathCacheEncodedStaticDynamicMixedAndInvalidation(t: ^testing.Test) {
 		i += 1
 	}
 	t.Equal(r.Dispatch(MakeReq("GET", "/static/hello")).body, "static")
-	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Fb")).body, "file:a/b")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files/a%2Bb")).body, "file:a+b")
+}
+
+@Test
+fun TestRejectEncodedTraversalSeparatorsControlCharsAndMalformedEscapes(t: ^testing.Test) {
+	var r = Router.New()
+	let hits: List[I64] = []
+	r.Use((ctx: Context, next: Handler) => {
+		hits.Push(1)
+		next(ctx)
+	})
+	r.Get("/files/*filepath", (ctx: Context) => {
+		hits.Push(1)
+		http.Response.Ok("file:" + ctx.Param("filepath"))
+	})
+	r.Get("/users/:name", (ctx: Context) => http.Response.Ok("user:" + ctx.Param("name")))
+
+	let badPaths: List[String] = ["/files/%2e%2e/etc/passwd", "/files/%2E%2E/etc/passwd", "/files/.%2e/etc/passwd", "/files/%2e/etc/passwd", "/files/%2fetc", "/files/a%2Fb", "/files/%5cetc", "/files/a\\b", "/files/%00", "/files/a%00b", "/files/a%0db", "/files/a%7fb", "/files/%ZZ", "/files/%2", "/files/%", "/files/%2e%2e/../ok", "/files/%ZZ/../ok"]
+	for p in badPaths {
+		let resp = r.Dispatch(MakeReq("GET", p))
+		t.Equal(resp.status, 400)
+	}
+	t.Equal(hits.Len(), 0)
+
+	// HEAD on invalid path also returns 400 with empty body.
+	let headBad = r.Dispatch(MakeReq("HEAD", "/files/%2e%2e/etc/passwd"))
+	t.Equal(headBad.status, 400)
+	t.Equal(headBad.body, "")
+	t.Equal(hits.Len(), 0)
+
+	// Normal percent-encoded segments still match and decode cleanly.
+	let okUser = r.Dispatch(MakeReq("GET", "/users/hello%20world"))
+	t.Equal(okUser.status, 200)
+	t.Equal(okUser.body, "user:hello world")
+	let okUtf8 = r.Dispatch(MakeReq("GET", "/users/%E8%B7%AF%E7%94%B1"))
+	t.Equal(okUtf8.status, 200)
+	t.Equal(okUtf8.body, "user:路由")
 }
 
 @Bench
