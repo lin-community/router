@@ -806,3 +806,199 @@ fun BenchRouterDispatchCachedMiddlewareChain(b: ^testing.Bench) {
 		b.Keep(resp.body.Len())
 	})
 }
+
+@Test
+fun TestTrieMatchingSpecificityAcrossPrefixBranches(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/*rest", (ctx: Context) => http.Response.Ok("root-wild:" + ctx.Param("rest")))
+	r.Get("/:x/b", (ctx: Context) => http.Response.Ok("param-b:" + ctx.Param("x")))
+	r.Get("/a/*w", (ctx: Context) => http.Response.Ok("a-wild:" + ctx.Param("w")))
+	r.Get("/a/:y", (ctx: Context) => http.Response.Ok("a-param:" + ctx.Param("y")))
+	r.Get("/a/:y/c", (ctx: Context) => http.Response.Ok("a-param-c:" + ctx.Param("y")))
+	r.Get("/a/b", (_ctx: Context) => http.Response.Ok("static-ab"))
+
+	t.Equal(r.Dispatch(MakeReq("GET", "/a/b")).body, "static-ab")
+	t.Equal(r.Dispatch(MakeReq("GET", "/a/zz")).body, "a-param:zz")
+	t.Equal(r.Dispatch(MakeReq("GET", "/a/zz/c")).body, "a-param-c:zz")
+	t.Equal(r.Dispatch(MakeReq("GET", "/q/b")).body, "param-b:q")
+	t.Equal(r.Dispatch(MakeReq("GET", "/root/child/leaf")).body, "root-wild:root/child/leaf")
+	t.Equal(r.Dispatch(MakeReq("GET", "/")).body, "root-wild:")
+}
+
+@Test
+fun TestTrieMethodPrecedenceAndSameShapeOrder(t: ^testing.Test) {
+	var r = Router.New()
+	r.Post("/things/special", (_ctx: Context) => http.Response.Ok("post-static"))
+	r.Get("/things/:id", (ctx: Context) => http.Response.Ok("get-param:" + ctx.Param("id")))
+	r.Post("/things/:id", (ctx: Context) => http.Response.Ok("post-param:" + ctx.Param("id")))
+
+	// A static path with only POST does not shadow a parametric GET for GET requests.
+	t.Equal(r.Dispatch(MakeReq("GET", "/things/special")).body, "get-param:special")
+	t.Equal(r.Dispatch(MakeReq("POST", "/things/special")).body, "post-static")
+	t.Equal(r.Dispatch(MakeReq("POST", "/things/42")).body, "post-param:42")
+	let r405 = r.Dispatch(MakeReq("DELETE", "/things/special"))
+	t.Equal(r405.status, 405)
+	t.Equal(r405.headers.GetOr("Allow", ""), "GET, POST")
+
+	// Same-shape parameter routes keep per-method lookup and first-registration precedence.
+	var s = Router.New()
+	s.Get("/p/:id", (ctx: Context) => http.Response.Ok("id:" + ctx.Param("id") + ":name=" + ctx.Param("name")))
+	s.Post("/p/:name", (ctx: Context) => http.Response.Ok("name:" + ctx.Param("name")))
+	s.Any("/p/:third", (ctx: Context) => http.Response.Ok("third:" + ctx.Param("third")))
+	t.Equal(s.Dispatch(MakeReq("GET", "/p/7")).body, "id:7:name=")
+	t.Equal(s.Dispatch(MakeReq("POST", "/p/7")).body, "name:7")
+	t.Equal(s.Dispatch(MakeReq("DELETE", "/p/7")).body, "third:7")
+	t.Equal(s.Dispatch(MakeReq("PUT", "/p/7")).body, "third:7")
+
+	// HEAD falls back to GET over Any and strips the body while preserving Content-Length.
+	let head = s.Dispatch(MakeReq("HEAD", "/p/7"))
+	t.Equal(head.status, 200)
+	t.Equal(head.body, "")
+	t.Equal(head.headers.GetOr("Content-Length", ""), "10")
+}
+
+@Test
+fun TestTrieWildcardOptionalAndAllowAcrossBranches(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/docs/*path", (ctx: Context) => http.Response.Ok("wild:" + ctx.Param("path")))
+	r.Post("/docs/:page", (ctx: Context) => http.Response.Ok("post:" + ctx.Param("page")))
+	r.Delete("/docs/index", (_ctx: Context) => http.Response.Ok("del-index"))
+
+	t.Equal(r.Dispatch(MakeReq("GET", "/docs")).body, "wild:")
+	t.Equal(r.Dispatch(MakeReq("GET", "/docs/index")).body, "wild:index")
+	t.Equal(r.Dispatch(MakeReq("GET", "/docs/a/b")).body, "wild:a/b")
+	t.Equal(r.Dispatch(MakeReq("POST", "/docs/index")).body, "post:index")
+	t.Equal(r.Dispatch(MakeReq("DELETE", "/docs/index")).body, "del-index")
+	let denied = r.Dispatch(MakeReq("PATCH", "/docs/index"))
+	t.Equal(denied.status, 405)
+	t.Equal(denied.headers.GetOr("Allow", ""), "DELETE, GET, POST")
+
+	var opt = Router.New()
+	opt.Get("/opt/:id/*rest", (ctx: Context) => http.Response.Ok("id:" + ctx.Param("id") + "|rest=" + ctx.Param("rest")))
+	t.Equal(opt.Dispatch(MakeReq("GET", "/opt/5")).body, "id:5|rest=")
+	t.Equal(opt.Dispatch(MakeReq("GET", "/opt/5/a/b")).body, "id:5|rest=a/b")
+}
+
+@Test
+fun TestGroupMountAndMiddlewareOrderWithLargePrefixTable(t: ^testing.Test) {
+	var root = Router.New()
+	root.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("R(" + resp.body + ")")
+	})
+	var api = root.WithPrefix("/api").WithMiddleware((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("A(" + resp.body + ")")
+	})
+	var admin = api.WithPrefix("/admin").WithMiddleware((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("D(" + resp.body + ")")
+	})
+	admin.Get("/items/:id", (ctx: Context) => http.Response.Ok("item:" + ctx.Param("id")))
+	api.Post("/items", (_ctx: Context) => http.Response.New(201, "Created", "created"))
+
+	var sub = Router.New()
+	sub.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		http.Response.Ok("S(" + resp.body + ")")
+	})
+	sub.Get("/ping/:name", (ctx: Context) => http.Response.Ok("pong:" + ctx.Param("name")))
+	root.Mount("/mounted", sub)
+
+	t.Equal(root.Dispatch(MakeReq("GET", "/api/admin/items/9")).body, "R(A(D(item:9)))")
+	t.Equal(root.Dispatch(MakeReq("POST", "/api/items")).body, "R(A(created))")
+	t.Equal(root.Dispatch(MakeReq("GET", "/mounted/ping/lin")).body, "R(S(pong:lin))")
+	let denied = root.Dispatch(MakeReq("DELETE", "/api/admin/items/9"))
+	t.Equal(denied.body, "R(405 Method Not Allowed)")
+}
+
+@Test
+fun TestLargeRouteTableStaticParamWildcardDispatch(t: ^testing.Test) {
+	var r = Router.New()
+	var i: I64 = 0
+	for i < 120 {
+		let idx = i
+		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => http.Response.Ok("static:" + I64ToString(idx)))
+		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (ctx: Context) => http.Response.Ok("param:" + I64ToString(idx) + ":" + ctx.Param("id")))
+		r.Get("/files" + I64ToString(i) + "/*rest", (ctx: Context) => http.Response.Ok("wild:" + I64ToString(idx) + ":" + ctx.Param("rest")))
+		i += 1
+	}
+	t.Equal(r.RouteCount(), 360)
+	t.Equal(r.Dispatch(MakeReq("GET", "/api/v1/svc0/status")).body, "static:0")
+	t.Equal(r.Dispatch(MakeReq("GET", "/api/v1/svc59/status")).body, "static:59")
+	t.Equal(r.Dispatch(MakeReq("GET", "/api/v1/svc119/status")).body, "static:119")
+	t.Equal(r.Dispatch(MakeReq("GET", "/api/v1/svc77/item-42")).body, "param:77:item-42")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files88/a/b/c")).body, "wild:88:a/b/c")
+	t.Equal(r.Dispatch(MakeReq("GET", "/files88")).body, "wild:88:")
+	t.Equal(r.Dispatch(MakeReq("GET", "/api/v1/svc500/status")).status, 404)
+	let denied = r.Dispatch(MakeReq("DELETE", "/api/v1/svc45/status"))
+	t.Equal(denied.status, 405)
+	t.Equal(denied.headers.GetOr("Allow", ""), "GET")
+	let head = r.Dispatch(MakeReq("HEAD", "/api/v1/svc45/status"))
+	t.Equal(head.status, 200)
+	t.Equal(head.body, "")
+	t.Equal(head.headers.GetOr("Content-Length", ""), "9")
+}
+
+fun BenchCannedResponse() -> http.Response {
+	http.Response{
+		status: 200
+		statusText: "OK"
+		headers: [:]
+		body: "ok"
+	}
+}
+
+@Bench
+fun BenchRouterDispatchStaticPrebuilt(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Get("/static/hello", (_ctx: Context) => canned)
+	let req = MakeReq("GET", "/static/hello")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchParamPrebuilt(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Get("/users/:id", (_ctx: Context) => canned)
+	let req = MakeReq("GET", "/users/12345")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchLargeTable300UniquePaths(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	var i: I64 = 0
+	for i < 150 {
+		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => canned)
+		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (_ctx: Context) => canned)
+		i += 1
+	}
+	var w: I64 = 0
+	for w < 20 {
+		r.Get("/assets" + I64ToString(w) + "/*rest", (_ctx: Context) => canned)
+		w += 1
+	}
+	let reqs: List[http.Request] = List[http.Request].WithCapacity(300)
+	var p: I64 = 0
+	for p < 150 {
+		reqs.Push(MakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/status"))
+		reqs.Push(MakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/item" + I64ToString(p)))
+		p += 1
+	}
+	b.Iter(() => {
+		for req in reqs {
+			let resp = r.Dispatch(req)
+			b.Keep(resp.status)
+		}
+	})
+}
