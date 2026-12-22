@@ -269,7 +269,7 @@ fun TestWithPrefixGroupsAndSubRouterMounting(t: ^testing.Test) {
 			t.Equal(wireResp.status, 200)
 			t.Equal(wireResp.body, "G(LIB(book:108))")
 		}
-		.Err(e) => t.Fail("ParseRequest failed: " + e)
+		.Err(e) => t.Fail("ParseRequest failed: " + e.ToString())
 	}
 }
 

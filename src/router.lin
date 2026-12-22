@@ -1559,17 +1559,42 @@ def Router {
 		resp
 	}
 
-	/// Accepts and dispatches a single HTTP/1.1 connection on `listener`.
+	/// Accepts and dispatches a single HTTP/1.1 connection on `server`.
 
-	pub fun ServeOne(self, listener: net.TcpListener) -> Unit ! String {
+	pub fun ServeOne(self, server: http.Server) -> Unit ! String {
 		let r = self
-		http.ServeOne(listener, (req: http.Request) => r.Dispatch(req))
+		match server.ServeOne((req: http.Request) => r.Dispatch(req)) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e.ToString())
+		}
 	}
 
 	/// Starts a concurrent HTTP/1.1 server on `host:port` dispatching incoming requests through this `Router`.
 
 	pub fun Serve(self, host: String, port: I64) -> Unit ! String {
+		if port < 0 || port > 65535 { return .Err("router: invalid port") }
+		let addr = match net.SocketAddr.FromHostPort(host, port as U16) {
+			.Some(a) => a
+			.None => {
+				let ips = match net.Resolve(host) {
+					.Ok(list) => list
+					.Err(e) => return .Err(e.ToString())
+				}
+				if ips.Len() == 0 { return .Err("router: failed to resolve host: " + host) }
+				net.SocketAddr.New(ips[0], port as U16)
+			}
+		}
+		var server = match http.Server.Bind(addr, http.ServerOptions{}) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e.ToString())
+		}
+		defer {
+			server.Close()
+		}
 		let r = self
-		http.Serve(host, port, (req: http.Request) => r.Dispatch(req))
+		match server.Serve((req: http.Request) => r.Dispatch(req)) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e.ToString())
+		}
 	}
 }
