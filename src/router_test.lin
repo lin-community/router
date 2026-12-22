@@ -1,7 +1,10 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.http
+import std.io
+import std.net
 import std.testing
+import std.time
 
 fun MakeReq(method: String, path: String) -> http.Request {
 	http.Request{
@@ -269,7 +272,7 @@ fun TestWithPrefixGroupsAndSubRouterMounting(t: ^testing.Test) {
 			t.Equal(wireResp.status, 200)
 			t.Equal(wireResp.body, "G(LIB(book:108))")
 		}
-		.Err(e) => t.Fail("ParseRequest failed: " + e)
+		.Err(e) => t.Fail("ParseRequest failed: " + e.ToString())
 	}
 }
 
@@ -386,6 +389,20 @@ fun TestContextStructLiteralDefaults(t: ^testing.Test) {
 	t.Assert(ctx.HasHeader("x-legacy"), "expected case-insensitive header lookup on literal Context")
 	t.Equal(ctx.QueryParam("x"), "7")
 	t.Equal(ctx.Param("id"), "9")
+}
+
+@Test
+fun TestBuildLowerHeadersFastPathLowercaseAndTrimmed(t: ^testing.Test) {
+	let lower: Map[String, String] = ["x-request-id": "req-8", "accept": "text/plain"]
+	let normalized = BuildLowerHeaders(lower)
+	t.Equal(normalized.GetOr("x-request-id", ""), "req-8")
+	t.Equal(normalized.GetOr("accept", ""), "text/plain")
+
+	let messy: Map[String, String] = [" X-Request-ID ": "req-9", "Accept": "application/json"]
+	let cleaned = BuildLowerHeaders(messy)
+	t.Equal(cleaned.GetOr("x-request-id", ""), "req-9")
+	t.Equal(cleaned.GetOr("accept", ""), "application/json")
+	t.Equal(cleaned.Len(), 2)
 }
 
 @Test
@@ -608,21 +625,129 @@ fun TestRejectEncodedTraversalSeparatorsControlCharsAndMalformedEscapes(t: ^test
 	t.Equal(okUtf8.body, "user:路由")
 }
 
-@Bench
-fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
+@Test
+fun TestRouterHttpServerBindAndServeOne(t: ^testing.Test) {
 	var r = Router.New()
-	var i: I64 = 0
-	for i < 100 {
-		let path = "/api/v1/resource" + I64ToString(i) + "/:id"
-		r.Get(path, (ctx: Context) => http.Response.Ok(ctx.Param("id")))
-		i += 1
-	}
-	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
-	let req = MakeReq("GET", "/users/12345?tag=lin&page=2")
-	b.Iter(() => {
-		let resp = r.Dispatch(req)
-		b.Keep(resp.body.Len())
+	r.Use((ctx: Context, next: Handler) => {
+		var resp = next(ctx)
+		match resp.SetHeader("X-Router-Middleware", "v2") {
+			.Ok(_) => {}
+			.Err(e) => panic ("SetHeader failed: " + e.ToString())
+		}
+		resp
 	})
+	r.Get("/bind/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id") + "|" + ctx.QueryParam("q") + "|" + ctx.Header("x-probe")))
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var srv = match r.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Router.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	let bound = srv.LocalAddr()
+	t.Assert(bound.port != 0u16, "expected an ephemeral loopback port")
+	let serverTask = spawn {
+		_ = srv.ServeOne()
+	}
+	var conn = match net.TcpStream.Connect(bound) {
+		.Ok(c) => c
+		.Err(e) => {
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback connect failed: " + e.ToString())
+			return
+		}
+	}
+	let rawReq = "GET /bind/42?q=lin HTTP/1.1\r\nHost: localhost\r\nX-Probe: ok\r\nConnection: close\r\n\r\n"
+	match io.WriteAll[net.TcpStream](var conn, rawReq.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			conn.Close()
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback write failed: " + e.ToString())
+			return
+		}
+	}
+	let rawResp = match io.ReadAll[net.TcpStream](var conn) {
+		.Ok(bytes) => String.FromBytes(bytes.AsSlice())
+		.Err(e) => {
+			conn.Close()
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback read failed: " + e.ToString())
+			return
+		}
+	}
+	conn.Close()
+	let closeStart = time.NowNanos()
+	srv.Close()
+	let closeNanos = time.ElapsedNanos(closeStart)
+	_ = serverTask.Join()
+	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + I64ToString(closeNanos))
+
+	t.Assert(rawResp.StartsWith("HTTP/1.1 200 OK"), "unexpected status line: " + rawResp)
+	t.Assert(rawResp.Contains("X-Router-Middleware: v2\r\n"), "missing middleware header: " + rawResp)
+	t.Assert(rawResp.EndsWith("\r\n\r\n42|lin|ok"), "unexpected body: " + rawResp)
+	// Close is idempotent and leaves the bound address inspectable.
+	srv.Close()
+	t.Equal(srv.LocalAddr().ToString(), bound.ToString())
+}
+
+@Test
+fun TestRouterStdHttpV2HeadersAndSocketAddr(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/hdr", (ctx: Context) => http.Response.Ok(ctx.Header("x-token") + "|" + ctx.HeaderOr("X-Token", "none")))
+
+	var req = http.Request.New("GET", "/hdr")
+	match req.SetHeader("X-Token", "tok-7") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Request.SetHeader failed: " + e.ToString())
+	}
+	t.Equal(r.Dispatch(req).body, "tok-7|tok-7")
+	// std.http v2 SetHeader rejects CRLF injection and spaces in header names.
+	match req.SetHeader("X-Bad", "ok\r\nInjected: 1") {
+		.Ok(_) => t.Fail("expected InvalidHeader for CRLF value")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+	match req.SetHeader("Bad Name", "v") {
+		.Ok(_) => t.Fail("expected InvalidHeader for invalid name")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+
+	var out = http.Response.Ok("x")
+	match out.SetHeader("X-Out", "1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Response.SetHeader failed: " + e.ToString())
+	}
+	t.Equal(out.Header("x-out") ?? "", "1")
+	match out.SetHeader("X-Bad", "bad\r\nvalue") {
+		.Ok(_) => t.Fail("expected InvalidHeader for response CRLF")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+
+	let v4 = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)
+	t.Equal(v4.ToString(), "127.0.0.1:8080")
+	let fromHost = match net.SocketAddr.FromHostPort("127.0.0.1", 0u16) {
+		.Some(a) => a
+		.None => {
+			t.Fail("FromHostPort failed")
+			return
+		}
+	}
+	t.Assert(fromHost.port == 0u16)
+	t.Assert(fromHost.ip.IsLoopback())
+	let v6 = match net.SocketAddr.Parse("[::1]:443") {
+		.Some(a) => a
+		.None => {
+			t.Fail("SocketAddr.Parse IPv6 failed")
+			return
+		}
+	}
+	t.Equal(v6.ToString(), "[::1]:443")
+	t.Assert(v6.ip.IsV6())
 }
 
 @Test
@@ -796,35 +921,6 @@ fun TestMountSelfSnapshotsRoutes(t: ^testing.Test) {
 	t.Equal(r.Dispatch(MakeReq("GET", "/sub/ping")).body, "pong")
 }
 
-@Bench
-fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
-	var r = Router.New()
-	r.Get("/users/:id/posts/:post", (ctx: Context) => http.Response.Ok(ctx.Param("id") + ":" + ctx.Param("post")))
-	let req = MakeReq("GET", "/users/alice%20smith/posts/42?x=1&y=2")
-	b.Iter(() => {
-		let resp = r.Dispatch(req)
-		b.Keep(resp.body.Len())
-	})
-}
-
-@Bench
-fun BenchRouterDispatchCachedMiddlewareChain(b: ^testing.Bench) {
-	var r = Router.New()
-	r.Use((ctx: Context, next: Handler) => next(ctx))
-	r.Use((ctx: Context, next: Handler) => {
-		let resp = next(ctx)
-		resp.headers.Set("X-Bench", "1")
-		resp
-	})
-	r.Use((ctx: Context, next: Handler) => next(ctx))
-	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
-	let req = MakeReq("GET", "/users/12345?tag=lin")
-	b.Iter(() => {
-		let resp = r.Dispatch(req)
-		b.Keep(resp.body.Len())
-	})
-}
-
 @Test
 fun TestTrieMatchingSpecificityAcrossPrefixBranches(t: ^testing.Test) {
 	var r = Router.New()
@@ -956,67 +1052,4 @@ fun TestLargeRouteTableStaticParamWildcardDispatch(t: ^testing.Test) {
 	t.Equal(head.status, 200)
 	t.Equal(head.body, "")
 	t.Equal(head.headers.GetOr("Content-Length", ""), "9")
-}
-
-fun BenchCannedResponse() -> http.Response {
-	http.Response{
-		status: 200
-		statusText: "OK"
-		headers: [:]
-		body: "ok"
-	}
-}
-
-@Bench
-fun BenchRouterDispatchStaticPrebuilt(b: ^testing.Bench) {
-	var r = Router.New()
-	let canned = BenchCannedResponse()
-	r.Get("/static/hello", (_ctx: Context) => canned)
-	let req = MakeReq("GET", "/static/hello")
-	b.Iter(() => {
-		let resp = r.Dispatch(req)
-		b.Keep(resp.status)
-	})
-}
-
-@Bench
-fun BenchRouterDispatchParamPrebuilt(b: ^testing.Bench) {
-	var r = Router.New()
-	let canned = BenchCannedResponse()
-	r.Get("/users/:id", (_ctx: Context) => canned)
-	let req = MakeReq("GET", "/users/12345")
-	b.Iter(() => {
-		let resp = r.Dispatch(req)
-		b.Keep(resp.status)
-	})
-}
-
-@Bench
-fun BenchRouterDispatchLargeTable300UniquePaths(b: ^testing.Bench) {
-	var r = Router.New()
-	let canned = BenchCannedResponse()
-	var i: I64 = 0
-	for i < 150 {
-		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => canned)
-		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (_ctx: Context) => canned)
-		i += 1
-	}
-	var w: I64 = 0
-	for w < 20 {
-		r.Get("/assets" + I64ToString(w) + "/*rest", (_ctx: Context) => canned)
-		w += 1
-	}
-	let reqs: List[http.Request] = List[http.Request].WithCapacity(300)
-	var p: I64 = 0
-	for p < 150 {
-		reqs.Push(MakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/status"))
-		reqs.Push(MakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/item" + I64ToString(p)))
-		p += 1
-	}
-	b.Iter(() => {
-		for req in reqs {
-			let resp = r.Dispatch(req)
-			b.Keep(resp.status)
-		}
-	})
 }

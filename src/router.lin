@@ -127,7 +127,8 @@ fun TrimAsciiSpace(s: String) -> String {
 			break
 		}
 	}
-	s.Slice(a, b)
+	if a == 0 && b == s.Len() { return s }
+	s[a..b]
 }
 
 fun AsciiUpper(s: String) -> String {
@@ -273,12 +274,18 @@ fun NormalizeAndDecodePathSlow(rawPath: String) -> struct(String, List[String]) 
 		for j < n && rawPath.ByteAt(j) != b'/' {
 			j += 1
 		}
-		let seg = rawPath.Slice(i, j)
+		let seg = rawPath[i..j]
 		if seg == "." {
 		} else if seg == ".." {
 			if rawStack.Len() > 0 {
-				_ = rawStack.Pop()
-				_ = decodedStack.Pop()
+				match rawStack.Pop() {
+					.Some(_) => {}
+					.None => {}
+				}
+				match decodedStack.Pop() {
+					.Some(_) => {}
+					.None => {}
+				}
 			}
 		} else {
 			let decoded = try PathUnescapeStrict(seg)
@@ -318,7 +325,7 @@ fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! St
 		for j < n && rawPath.ByteAt(j) != b'/' {
 			j += 1
 		}
-		let seg = rawPath.Slice(i, j)
+		let seg = rawPath[i..j]
 		if seg.Len() == 0 || seg == "." || seg == ".." {
 			return NormalizeAndDecodePathSlow(rawPath)
 		}
@@ -388,11 +395,11 @@ fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
 	var target = rawTarget
 	let hashIdx = IndexOfByte(target, b'#')
 	if hashIdx >= 0 {
-		target = target.Slice(0, hashIdx)
+		target = target[0..hashIdx]
 	}
 	let qIdx = IndexOfByte(target, b'?')
 	if qIdx < 0 { return .(target, "") }
-	.(target.Slice(0, qIdx), target.Slice(qIdx + 1, target.Len()))
+	.(target[0..qIdx], target[qIdx + 1..target.Len()])
 }
 
 /// Normalizes a URL path by ensuring a leading `'/'`, collapsing repeated slashes, resolving `.` and `..` segments, and trimming trailing slashes (except root `"/"`).
@@ -409,12 +416,15 @@ pub fun CleanPath(rawPath: String) -> String {
 		for j < n && rawPath.ByteAt(j) != b'/' {
 			j += 1
 		}
-		let seg = rawPath.Slice(i, j)
+		let seg = rawPath[i..j]
 		if seg == "." {
 		} else if seg == ".." {
 			// Ignore current-segment marker
 			if stack.Len() > 0 {
-				_ = stack.Pop()
+				match stack.Pop() {
+					.Some(_) => {}
+					.None => {}
+				}
 			}
 		} else {
 			stack.Push(seg)
@@ -443,7 +453,7 @@ fun SplitSegments(normPath: String) -> List[String] {
 		for j < n && normPath.ByteAt(j) != b'/' {
 			j += 1
 		}
-		out.Push(normPath.Slice(i, j))
+		out.Push(normPath[i..j])
 		i = j
 	}
 	out
@@ -462,11 +472,11 @@ fun ParsePattern(normPattern: String) -> List[PatSeg] {
 	let segs: List[PatSeg] = List[PatSeg].WithCapacity(rawSegs.Len())
 	for s in rawSegs {
 		if s.StartsWith("*") {
-			let name = if s.Len() > 1 { s.Slice(1, s.Len()) } else { "*" }
+			let name = if s.Len() > 1 { s[1..s.Len()] } else { "*" }
 			segs.Push(PatSeg{ kind: SEG_WILDCARD; text: name })
 			break
 		} else if s.StartsWith(":") {
-			let name = s.Slice(1, s.Len())
+			let name = s[1..s.Len()]
 			segs.Push(PatSeg{ kind: SEG_PARAM; text: name })
 		} else {
 			segs.Push(PatSeg{ kind: SEG_STATIC; text: PathUnescapeLossy(s) })
@@ -708,7 +718,7 @@ fun SetHeaderCI(hdrs: Map[String, String], name: String, val: String) {
 }
 
 fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
-	let q = if rawQuery.StartsWith("?") { rawQuery.Slice(1, rawQuery.Len()) } else { rawQuery }
+	let q = if rawQuery.StartsWith("?") { rawQuery[1..rawQuery.Len()] } else { rawQuery }
 	if q.Len() == 0 {
 		let empty: List[struct(String, String)] = []
 		return empty
@@ -720,15 +730,15 @@ fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
 		for amp < q.Len() && q.ByteAt(amp) != b'&' {
 			amp += 1
 		}
-		let part = q.Slice(pos, amp)
+		let part = q[pos..amp]
 		pos = amp + 1
 		if part.Len() == 0 { continue }
 		let eq = IndexOfByte(part, b'=')
 		if eq < 0 {
 			out.Push(.(QueryUnescapeLossy(part), ""))
 		} else {
-			let k = QueryUnescapeLossy(part.Slice(0, eq))
-			let v = QueryUnescapeLossy(part.Slice(eq + 1, part.Len()))
+			let k = QueryUnescapeLossy(part[0..eq])
+			let v = QueryUnescapeLossy(part[eq + 1..part.Len()])
 			out.Push(.(k, v))
 		}
 	}
@@ -785,6 +795,26 @@ pub struct Context {
 	internalAllow: String = ""
 }
 
+fun IsNormalizedHeaderKey(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 { return true }
+	let first = s.ByteAt(0)
+	if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
+		return false
+	}
+	let last = s.ByteAt(n - 1)
+	if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
+		return false
+	}
+	var i = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		if c >= b'A' && c <= b'Z' { return false }
+		i += 1
+	}
+	true
+}
+
 fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
 	if headers.Len() == 0 {
 		// Never alias the caller's map: middleware may populate `ctx.req.headers` later with
@@ -792,6 +822,15 @@ fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
 		let empty: Map[String, String] = [:]
 		return empty
 	}
+	// Fast path: all keys already lowercase and trimmed, reuse the map with zero allocations.
+	var allNormalized = true
+	for k, _ in headers {
+		if !IsNormalizedHeaderKey(k) {
+			allNormalized = false
+			break
+		}
+	}
+	if allNormalized { return headers }
 	let out: Map[String, String] = [:]
 	for k, v in headers {
 		out.Set(AsciiLower(TrimAsciiSpace(k)), v)
@@ -1559,17 +1598,77 @@ def Router {
 		resp
 	}
 
-	/// Accepts and dispatches a single HTTP/1.1 connection on `listener`.
+	/// Binds a std.http v2 server on `addr` with `opts`, returning a router-aware server handle.
 
-	pub fun ServeOne(self, listener: net.TcpListener) -> Unit ! String {
-		let r = self
-		http.ServeOne(listener, (req: http.Request) => r.Dispatch(req))
+	pub fun Bind(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Server ! http.HttpError {
+		let bound = try http.Server.Bind(addr, opts)
+		.Ok(Server{ inner: bound; router: self })
+	}
+
+	/// Binds on `addr` and accepts/dispatches a single HTTP/1.1 connection, closing the listener on return.
+
+	pub fun ServeOne(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Unit ! http.HttpError {
+		var srv = try self.Bind(addr, opts)
+		defer {
+			srv.Close()
+		}
+		srv.ServeOne()
 	}
 
 	/// Starts a concurrent HTTP/1.1 server on `host:port` dispatching incoming requests through this `Router`.
 
-	pub fun Serve(self, host: String, port: I64) -> Unit ! String {
-		let r = self
-		http.Serve(host, port, (req: http.Request) => r.Dispatch(req))
+	pub fun Serve(self, host: String, port: I64) -> Unit ! http.HttpError {
+		if port < 0 || port > 65535 {
+			return .Err(http.HttpError.New(.InvalidUrl, "router: port out of range"))
+		}
+		let sockPort = port as U16
+		let addr = match net.SocketAddr.FromHostPort(host, sockPort) {
+			.Some(a) => a
+			.None => {
+				let resolved = match net.Resolve(host) {
+					.Ok(ips) => ips
+					.Err(e) => return .Err(http.HttpError.FromIo(e))
+				}
+				if resolved.Len() == 0 {
+					return .Err(http.HttpError.New(.InvalidUrl, "router: host did not resolve: " + host))
+				}
+				net.SocketAddr.New(resolved[0], sockPort)
+			}
+		}
+		var srv = try self.Bind(addr, http.ServerOptions{})
+		defer {
+			srv.Close()
+		}
+		srv.Serve()
+	}
+}
+
+/// Bound `std.http` v2 server that dispatches every incoming request through its owning `Router`.
+pub struct Server {
+	inner: http.Server
+	router: Router
+}
+
+def Server {
+	/// Returns the bound local address (useful for ephemeral `:0` ports).
+	pub fun LocalAddr(self) -> net.SocketAddr {
+		self.inner.LocalAddr()
+	}
+
+	/// Accepts and dispatches a single HTTP/1.1 connection (including Keep-Alive requests on it).
+	pub fun ServeOne(self) -> Unit ! http.HttpError {
+		let r = self.router
+		self.inner.ServeOne((req: http.Request) => r.Dispatch(req))
+	}
+
+	/// Accepts connections in a loop, dispatching each through the router on a spawned task.
+	pub fun Serve(self) -> Unit ! http.HttpError {
+		let r = self.router
+		self.inner.Serve((req: http.Request) => r.Dispatch(req))
+	}
+
+	/// Closes the underlying listener (idempotent).
+	pub fun Close(var self) {
+		self.inner.Close()
 	}
 }

@@ -8,7 +8,7 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in 
 - **Rich Request `Context`**: Convenient `Param` / `ParamOr`, decoded `QueryParam` / `QueryParamOr` / `QueryAll`, and ASCII case-insensitive `Header` / `HeaderOr` lookups over `http.Request`.
 - **Full HTTP Method Support**: `Get`, `Post`, `Put`, `Delete`, `Patch`, `Head`, `Options`, `Any`, and `Handle`, with automatic `HEAD` fallback to matching `GET` routes, RFC-compliant `405 Method Not Allowed` responses with sorted `Allow` headers, and customizable `SetNotFound`.
 - **Composable Middlewares & Route Grouping**: Global `Use`, scoped `WithPrefix` and `WithMiddleware` views, standalone sub-router `Mount`, and built-in `CorsMiddleware`, `ApplyCorsHeaders`, `CorsResponse`, `StaticHeaders`, and `RecoverMiddleware`.
-- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Serve(host, port)` and `ServeOne(listener)` wrappers around `std.http`.
+- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)` wrappers around the `std.http` v2 `Server` API.
 
 ## Installation
 
@@ -26,6 +26,7 @@ lin fetch
 ```lin
 import router
 import std.http
+import std.net
 
 pub fun Main() -> I64 {
 	var r = router.Router.New()
@@ -55,11 +56,20 @@ pub fun Main() -> I64 {
 		http.Response.Json("{\"id\":\"" + id + "\",\"page\":\"" + page + "\"}")
 	})
 
-	// Start listening on 127.0.0.1:8080 (or test in-memory via r.Dispatch(req))
-	match r.Serve("127.0.0.1", 8080) {
+	// Bind a std.http v2 server on 127.0.0.1:8080 (or test in-memory via r.Dispatch(req))
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)
+	var srv = match r.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(err) => {
+			Println("bind error: " + err.ToString())
+			return 1
+		}
+	}
+	defer { srv.Close() }
+	match srv.Serve() {
 		.Ok(_) => 0
 		.Err(err) => {
-			Println("server error: " + err)
+			Println("server error: " + err.ToString())
 			1
 		}
 	}

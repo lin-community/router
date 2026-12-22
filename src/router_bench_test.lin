@@ -1,0 +1,140 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.testing
+
+fun BenchMakeReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun BenchCannedResponse() -> http.Response {
+	http.Response{
+		status: 200
+		statusText: "OK"
+		headers: [:]
+		body: "ok"
+	}
+}
+
+@Bench
+fun BenchRouterDispatchStaticRoute(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Get("/static/hello", (_ctx: Context) => canned)
+	let req = BenchMakeReq("GET", "/static/hello")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchParamRoute(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Get("/users/:id", (_ctx: Context) => canned)
+	let req = BenchMakeReq("GET", "/users/12345")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchMiddlewareChain(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Use((ctx: Context, next: Handler) => next(ctx))
+	r.Use((ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-Bench", "1")
+		resp
+	})
+	r.Use((ctx: Context, next: Handler) => next(ctx))
+	r.Get("/users/:id", (_ctx: Context) => canned)
+	let req = BenchMakeReq("GET", "/users/12345?tag=lin")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
+	var r = Router.New()
+	var i: I64 = 0
+	for i < 100 {
+		let path = "/api/v1/resource" + I64ToString(i) + "/:id"
+		r.Get(path, (ctx: Context) => http.Response.Ok(ctx.Param("id")))
+		i += 1
+	}
+	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
+	let req = BenchMakeReq("GET", "/users/12345?tag=lin&page=2")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.body.Len())
+	})
+}
+
+@Bench
+fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
+	var r = Router.New()
+	r.Get("/users/:id/posts/:post", (ctx: Context) => http.Response.Ok(ctx.Param("id") + ctx.Param("post")))
+	let req = BenchMakeReq("GET", "/users/alice%20smith/posts/42?x=1&y=2")
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.body.Len())
+	})
+}
+
+@Bench
+fun BenchRouterDispatchLowercaseHeaders(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	r.Get("/headers", (_ctx: Context) => canned)
+	let req = http.Request{
+		method: "GET"
+		path: "/headers"
+		headers: ["x-request-id": "req-42", "authorization": "token"]
+		body: ""
+	}
+	b.Iter(() => {
+		let resp = r.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchRouterDispatchLargeTable300UniquePaths(b: ^testing.Bench) {
+	var r = Router.New()
+	let canned = BenchCannedResponse()
+	var i: I64 = 0
+	for i < 150 {
+		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => canned)
+		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (_ctx: Context) => canned)
+		i += 1
+	}
+	var w: I64 = 0
+	for w < 20 {
+		r.Get("/assets" + I64ToString(w) + "/*rest", (_ctx: Context) => canned)
+		w += 1
+	}
+	let reqs: List[http.Request] = List[http.Request].WithCapacity(300)
+	var p: I64 = 0
+	for p < 150 {
+		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/status"))
+		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/item" + I64ToString(p)))
+		p += 1
+	}
+	b.Iter(() => {
+		for req in reqs {
+			let resp = r.Dispatch(req)
+			b.Keep(resp.status)
+		}
+	})
+}
