@@ -14,7 +14,7 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in 
 
 ```toml
 [dependencies]
-"lin-community/router" = "0.1.0"
+"lin-community/router" = "0.1.8"
 ```
 
 ```bash
