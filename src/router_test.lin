@@ -491,7 +491,7 @@ fun TestMiddlewareChainCacheInvalidationAndHotPath(t: ^testing.Test) {
 	for i < 500 {
 		let resp = r.Dispatch(MakeReq("GET", "/cached"))
 		if resp.body != "v2" || resp.headers.GetOr("X-M2", "") != "2" {
-			t.Fail("unexpected cached dispatch result at iteration " + I64ToString(i))
+			t.Fail("unexpected cached dispatch result at iteration " + i.ToString())
 			break
 		}
 		i += 1
@@ -578,9 +578,9 @@ fun TestPathCacheEncodedStaticDynamicMixedAndInvalidation(t: ^testing.Test) {
 	// Cache overflow stays bounded and keeps matching correct after eviction.
 	var i: I64 = 0
 	for i < 300 {
-		let bulk = r.Dispatch(MakeReq("GET", "/bulk/" + I64ToString(i)))
+		let bulk = r.Dispatch(MakeReq("GET", "/bulk/" + i.ToString()))
 		if bulk.status != 404 {
-			t.Fail("unexpected bulk status at " + I64ToString(i))
+			t.Fail("unexpected bulk status at " + i.ToString())
 			break
 		}
 		i += 1
@@ -686,7 +686,7 @@ fun TestRouterHttpServerBindAndServeOne(t: ^testing.Test) {
 	srv.Close()
 	let closeNanos = time.ElapsedNanos(closeStart)
 	_ = serverTask.Join()
-	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + I64ToString(closeNanos))
+	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + closeNanos.ToString())
 
 	t.Assert(rawResp.StartsWith("HTTP/1.1 200 OK"), "unexpected status line: " + rawResp)
 	t.Assert(rawResp.Contains("X-Router-Middleware: v2\r\n"), "missing middleware header: " + rawResp)
@@ -761,7 +761,7 @@ fun TestPathCacheReusesPathAcrossQueriesAndCapsMethods(t: ^testing.Test) {
 	// Distinct method names on the same path stay correct after the per-path match cache cap.
 	var i: I64 = 0
 	for i < 24 {
-		let resp = r.Dispatch(MakeReq("M" + I64ToString(i), "/q?x=" + I64ToString(i)))
+		let resp = r.Dispatch(MakeReq("M" + i.ToString(), "/q?x=" + i.ToString()))
 		t.Equal(resp.status, 405)
 		i += 1
 	}
@@ -781,7 +781,7 @@ fun TestConcurrentDispatchSharesPathCacheSafely(t: ^testing.Test) {
 		tasks.Push(spawn {
 			var i: I64 = 0
 			for i < 150 {
-				let id = I64ToString(w * 1000 + i)
+				let id = (w * 1000 + i).ToString()
 				let getResp = r.Dispatch(MakeReq("GET", "/users/" + id + "?q=v" + id))
 				if getResp.body != "id:" + id + ":v" + id {
 					panic ("concurrent GET mismatch: " + getResp.body)
@@ -792,7 +792,7 @@ fun TestConcurrentDispatchSharesPathCacheSafely(t: ^testing.Test) {
 				}
 				let denied = r.Dispatch(MakeReq("DELETE", "/users/" + id))
 				if denied.status != 405 {
-					panic ("concurrent 405 mismatch: " + I64ToString(denied.status))
+					panic ("concurrent 405 mismatch: " + denied.status.ToString())
 				}
 				i += 1
 			}
@@ -813,8 +813,8 @@ fun TestPathCacheCapEvictionAndClear(t: ^testing.Test) {
 	// Fill the path cache to its exact cap; the cap must trigger eviction only on the next new path.
 	var i: I64 = 0
 	for i < MAX_PATH_CACHE {
-		let resp = r.Dispatch(MakeReq("GET", "/hit/" + I64ToString(i) + "?q=" + I64ToString(i)))
-		t.Equal(resp.body, "hit:" + I64ToString(i))
+		let resp = r.Dispatch(MakeReq("GET", "/hit/" + i.ToString() + "?q=" + i.ToString()))
+		t.Equal(resp.body, "hit:" + i.ToString())
 		i += 1
 	}
 	t.Equal(r.pathCache.Len(), MAX_PATH_CACHE)
@@ -833,14 +833,14 @@ fun TestPathCacheCapEvictionAndClear(t: ^testing.Test) {
 	// Cache size stays bounded across many distinct paths.
 	var j: I64 = 0
 	for j < MAX_PATH_CACHE * 3 {
-		let resp = r.Dispatch(MakeReq("GET", "/hit/bulk" + I64ToString(j)))
-		if resp.body != "hit:bulk" + I64ToString(j) {
-			t.Fail("unexpected bulk response at " + I64ToString(j) + ": " + resp.body)
+		let resp = r.Dispatch(MakeReq("GET", "/hit/bulk" + j.ToString()))
+		if resp.body != "hit:bulk" + j.ToString() {
+			t.Fail("unexpected bulk response at " + j.ToString() + ": " + resp.body)
 			break
 		}
 		j += 1
 	}
-	t.Assert(r.pathCache.Len() <= MAX_PATH_CACHE, "path cache exceeded cap: " + I64ToString(r.pathCache.Len()))
+	t.Assert(r.pathCache.Len() <= MAX_PATH_CACHE, "path cache exceeded cap: " + r.pathCache.Len().ToString())
 
 	// Route registration clears cached path entries and subsequent dispatch works normally.
 	t.Assert(r.pathCache.Len() > 0, "expected populated cache before route registration")
@@ -863,7 +863,7 @@ fun TestConcurrentDispatchWithRouteRegistration(t: ^testing.Test) {
 		tasks.Push(spawn {
 			var i: I64 = 0
 			for i < 120 {
-				let id = I64ToString(rid * 1000 + i)
+				let id = (rid * 1000 + i).ToString()
 				let resp = r.Dispatch(MakeReq("GET", "/stable/" + id + "?q=" + id))
 				if resp.body != "stable:" + id {
 					panic ("concurrent stable dispatch mismatch: " + resp.body)
@@ -883,7 +883,7 @@ fun TestConcurrentDispatchWithRouteRegistration(t: ^testing.Test) {
 			var local = r
 			var i: I64 = 0
 			for i < 60 {
-				let name = I64ToString(gid * 1000 + i)
+				let name = (gid * 1000 + i).ToString()
 				local.Get("/dyn/" + name, (ctx: Context) => http.Response.Ok("dyn:" + ctx.path))
 				i += 1
 			}
@@ -901,7 +901,7 @@ fun TestConcurrentDispatchWithRouteRegistration(t: ^testing.Test) {
 	for g < 2 {
 		var k: I64 = 0
 		for k < 60 {
-			let name = I64ToString(g * 1000 + k)
+			let name = (g * 1000 + k).ToString()
 			let resp = r.Dispatch(MakeReq("GET", "/dyn/" + name))
 			t.Equal(resp.status, 200)
 			t.Equal(resp.body, "dyn:/dyn/" + name)
@@ -1032,9 +1032,9 @@ fun TestLargeRouteTableStaticParamWildcardDispatch(t: ^testing.Test) {
 	var i: I64 = 0
 	for i < 120 {
 		let idx = i
-		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => http.Response.Ok("static:" + I64ToString(idx)))
-		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (ctx: Context) => http.Response.Ok("param:" + I64ToString(idx) + ":" + ctx.Param("id")))
-		r.Get("/files" + I64ToString(i) + "/*rest", (ctx: Context) => http.Response.Ok("wild:" + I64ToString(idx) + ":" + ctx.Param("rest")))
+		r.Get("/api/v1/svc" + i.ToString() + "/status", (_ctx: Context) => http.Response.Ok("static:" + idx.ToString()))
+		r.Get("/api/v1/svc" + i.ToString() + "/:id", (ctx: Context) => http.Response.Ok("param:" + idx.ToString() + ":" + ctx.Param("id")))
+		r.Get("/files" + i.ToString() + "/*rest", (ctx: Context) => http.Response.Ok("wild:" + idx.ToString() + ":" + ctx.Param("rest")))
 		i += 1
 	}
 	t.Equal(r.RouteCount(), 360)

@@ -69,7 +69,7 @@ fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
 	var r = Router.New()
 	var i: I64 = 0
 	for i < 100 {
-		let path = "/api/v1/resource" + I64ToString(i) + "/:id"
+		let path = "/api/v1/resource" + i.ToString() + "/:id"
 		r.Get(path, (ctx: Context) => http.Response.Ok(ctx.Param("id")))
 		i += 1
 	}
@@ -115,20 +115,20 @@ fun BenchRouterDispatchLargeTable300UniquePaths(b: ^testing.Bench) {
 	let canned = BenchCannedResponse()
 	var i: I64 = 0
 	for i < 150 {
-		r.Get("/api/v1/svc" + I64ToString(i) + "/status", (_ctx: Context) => canned)
-		r.Get("/api/v1/svc" + I64ToString(i) + "/:id", (_ctx: Context) => canned)
+		r.Get("/api/v1/svc" + i.ToString() + "/status", (_ctx: Context) => canned)
+		r.Get("/api/v1/svc" + i.ToString() + "/:id", (_ctx: Context) => canned)
 		i += 1
 	}
 	var w: I64 = 0
 	for w < 20 {
-		r.Get("/assets" + I64ToString(w) + "/*rest", (_ctx: Context) => canned)
+		r.Get("/assets" + w.ToString() + "/*rest", (_ctx: Context) => canned)
 		w += 1
 	}
 	let reqs: List[http.Request] = List[http.Request].WithCapacity(300)
 	var p: I64 = 0
 	for p < 150 {
-		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/status"))
-		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + I64ToString(p) + "/item" + I64ToString(p)))
+		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + p.ToString() + "/status"))
+		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + p.ToString() + "/item" + p.ToString()))
 		p += 1
 	}
 	b.Iter(() => {

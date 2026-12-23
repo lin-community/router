@@ -997,7 +997,7 @@ fun FinalizeHeadResponse(resp: http.Response) -> http.Response {
 	var out = resp
 	let noBodyStatus = out.status == 204 || out.status == 304 || out.status >= 100 && out.status < 200
 	if !noBodyStatus && !HasHeaderCI(out.headers, "Content-Length") {
-		out.headers.Set("Content-Length", I64ToString(out.body.Len()))
+		out.headers.Set("Content-Length", out.body.Len().ToString())
 	}
 	out.body = ""
 	out
