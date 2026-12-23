@@ -1,6 +1,6 @@
 # router
 
-Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in the [Lin](https://github.com/mogud/lin) programming language.
+Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
