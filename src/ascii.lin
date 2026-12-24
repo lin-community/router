@@ -1,0 +1,141 @@
+// ASCII case folding, trimming, byte search, and target splitting helpers.
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun IndexOfByte(s: String, target: U8) -> I64 {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun TrimAsciiSpace(s: String) -> String {
+	var a = 0
+	var b = s.Len()
+	for a < b {
+		let c = s.ByteAt(a)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			a += 1
+		} else {
+			break
+		}
+	}
+	for b > a {
+		let c = s.ByteAt(b - 1)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			b -= 1
+		} else {
+			break
+		}
+	}
+	if a == 0 && b == s.Len() { return s }
+	s[a..b]
+}
+
+fun AsciiUpper(s: String) -> String {
+	var hasLower = false
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c >= b'a' && c <= b'z' {
+			hasLower = true
+			break
+		}
+		i += 1
+	}
+	if !hasLower { return s }
+	let sb = StringBuilder.New()
+	var j = 0
+	for j < s.Len() {
+		let c = s.ByteAt(j)
+		if c >= b'a' && c <= b'z' {
+			sb.AppendByte(c - 32)
+		} else {
+			sb.AppendByte(c)
+		}
+		j += 1
+	}
+	sb.Build()
+}
+
+fun AsciiLower(s: String) -> String {
+	var hasUpper = false
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c >= b'A' && c <= b'Z' {
+			hasUpper = true
+			break
+		}
+		i += 1
+	}
+	if !hasUpper { return s }
+	let sb = StringBuilder.New()
+	var j = 0
+	for j < s.Len() {
+		let c = s.ByteAt(j)
+		if c >= b'A' && c <= b'Z' {
+			sb.AppendByte(c + 32)
+		} else {
+			sb.AppendByte(c)
+		}
+		j += 1
+	}
+	sb.Build()
+}
+
+fun AsciiEqualFold(a: String, b: String) -> Bool {
+	let n = a.Len()
+	if b.Len() != n { return false }
+	var i = 0
+	for i < n {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca += 32
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb += 32
+		}
+		if ca != cb { return false }
+		i += 1
+	}
+	true
+}
+
+fun NormalizeMethod(method: String) -> String {
+	let m = AsciiUpper(TrimAsciiSpace(method))
+	if m == "ANY" { return "*" }
+	m
+}
+
+fun CountByte(s: String, target: U8) -> I64 {
+	var count: I64 = 0
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == target {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
+	var target = rawTarget
+	let hashIdx = IndexOfByte(target, b'#')
+	if hashIdx >= 0 {
+		target = target[0..hashIdx]
+	}
+	let qIdx = IndexOfByte(target, b'?')
+	if qIdx < 0 { return .(target, "") }
+	.(target[0..qIdx], target[qIdx + 1..target.Len()])
+}

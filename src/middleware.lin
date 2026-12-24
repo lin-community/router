@@ -1,0 +1,128 @@
+// Middleware types, chain composition, standard error responses, CORS, static headers, and panic recovery.
+
+import std.http
+
+/// Route handler function receiving a `Context` and returning an `http.Response`.
+pub type Handler = (Context) -> http.Response
+
+/// Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
+pub type Middleware = (Context, Handler) -> http.Response
+
+fun CopyMiddlewares(src: List[Middleware]) -> List[Middleware] {
+	let out: List[Middleware] = List[Middleware].WithCapacity(src.Len())
+	out.AppendAll(src)
+	out
+}
+
+fun ConcatMiddlewares3(a: List[Middleware], b: List[Middleware], c: List[Middleware]) -> List[Middleware] {
+	let out: List[Middleware] = List[Middleware].WithCapacity(a.Len() + b.Len() + c.Len())
+	out.AppendAll(a)
+	out.AppendAll(b)
+	out.AppendAll(c)
+	out
+}
+
+fun ComposeChain(mws: List[Middleware], target: Handler) -> Handler {
+	var chain = target
+	var i = mws.Len() - 1
+	for i >= 0 {
+		let mw = mws[i]
+		let next = chain
+		chain = (ctx: Context) => mw(ctx, next)
+		i -= 1
+	}
+	chain
+}
+
+fun DefaultNotFound(ctx: Context) -> http.Response {
+	_ = ctx
+	http.Response.NotFound("404 Not Found")
+}
+
+fun BadRequestResponse() -> http.Response {
+	http.Response.New(400, "Bad Request", "400 Bad Request")
+}
+
+fun MethodNotAllowedResponse(allow: String) -> http.Response {
+	let resp = http.Response.New(405, "Method Not Allowed", "405 Method Not Allowed")
+	resp.headers.Set("Allow", allow)
+	resp
+}
+
+fun MethodNotAllowedFromContext(ctx: Context) -> http.Response {
+	MethodNotAllowedResponse(ctx.internalAllow)
+}
+
+fun FinalizeHeadResponse(resp: http.Response) -> http.Response {
+	var out = resp
+	let noBodyStatus = out.status == 204 || out.status == 304 || out.status >= 100 && out.status < 200
+	if !noBodyStatus && !HasHeaderCI(out.headers, "Content-Length") {
+		out.headers.Set("Content-Length", out.body.Len().ToString())
+	}
+	out.body = ""
+	out
+}
+
+/// Applies standard CORS response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`) onto `resp`.
+pub fun ApplyCorsHeaders(resp: http.Response, origin: String) -> http.Response {
+	let allowOrigin = if origin == "" { "*" } else { origin }
+	SetHeaderCI(resp.headers, "Access-Control-Allow-Origin", allowOrigin)
+	if !HasHeaderCI(resp.headers, "Access-Control-Allow-Methods") {
+		SetHeaderCI(resp.headers, "Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+	}
+	if !HasHeaderCI(resp.headers, "Access-Control-Allow-Headers") {
+		SetHeaderCI(resp.headers, "Access-Control-Allow-Headers", "Content-Type, Authorization")
+	}
+	if allowOrigin != "*" && !HasHeaderCI(resp.headers, "Vary") {
+		SetHeaderCI(resp.headers, "Vary", "Origin")
+	}
+	resp
+}
+
+/// Creates a `204 No Content` CORS preflight response for `origin`.
+pub fun CorsResponse(origin: String) -> http.Response {
+	let resp = http.Response.New(204, "No Content", "")
+	_ = resp.headers.Delete("Content-Type")
+	let out = ApplyCorsHeaders(resp, origin)
+	SetHeaderCI(out.headers, "Access-Control-Max-Age", "86400")
+	out
+}
+
+/// Returns a `Middleware` that handles CORS preflight `OPTIONS` requests and attaches CORS headers to all responses.
+pub fun CorsMiddleware(origin: String) -> Middleware {
+	(ctx: Context, next: Handler) => {
+		if ctx.Method() == "OPTIONS" && ctx.Header("Access-Control-Request-Method") != "" {
+			return CorsResponse(origin)
+		}
+		let resp = next(ctx)
+		if ctx.Method() == "OPTIONS" && (resp.status == 404 || resp.status == 405) {
+			return CorsResponse(origin)
+		}
+		ApplyCorsHeaders(resp, origin)
+	}
+}
+
+/// Returns a `Middleware` that sets static key-value headers on every downstream response.
+pub fun StaticHeaders(headers: Map[String, String]) -> Middleware {
+	let snapshot: Map[String, String] = [:]
+	for k, v in headers {
+		snapshot.Set(k, v)
+	}
+	(ctx: Context, next: Handler) => {
+		let resp = next(ctx)
+		for k, v in snapshot {
+			SetHeaderCI(resp.headers, k, v)
+		}
+		resp
+	}
+}
+
+/// Returns a `Middleware` that recovers from downstream panics and converts them into `500 Internal Server Error` responses.
+pub fun RecoverMiddleware() -> Middleware {
+	(ctx: Context, next: Handler) => {
+		match recover { next(ctx) } {
+			.Ok(resp) => resp
+			.Err(_) => http.Response.New(500, "Internal Server Error", "500 Internal Server Error")
+		}
+	}
+}

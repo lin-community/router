@@ -1,0 +1,42 @@
+// `std.http` server binding helpers for `Router`.
+
+import std.http
+import std.net
+
+fun BindRouterServer(router: Router, addr: net.SocketAddr, opts: http.ServerOptions) -> Server ! http.HttpError {
+	let bound = try http.Server.Bind(addr, opts)
+	.Ok(Server{ inner: bound; router: router })
+}
+
+fun ServeOneRouter(router: Router, addr: net.SocketAddr, opts: http.ServerOptions) -> Unit ! http.HttpError {
+	var srv = try BindRouterServer(router, addr, opts)
+	defer {
+		srv.Close()
+	}
+	srv.ServeOne()
+}
+
+fun ServeRouter(router: Router, host: String, port: I64) -> Unit ! http.HttpError {
+	if port < 0 || port > 65535 {
+		return .Err(http.HttpError.New(.InvalidUrl, "router: port out of range"))
+	}
+	let sockPort = port as U16
+	let addr = match net.SocketAddr.FromHostPort(host, sockPort) {
+		.Some(a) => a
+		.None => {
+			let resolved = match net.Resolve(host) {
+				.Ok(ips) => ips
+				.Err(e) => return .Err(http.HttpError.FromIo(e))
+			}
+			if resolved.Len() == 0 {
+				return .Err(http.HttpError.New(.InvalidUrl, "router: host did not resolve: " + host))
+			}
+			net.SocketAddr.New(resolved[0], sockPort)
+		}
+	}
+	var srv = try BindRouterServer(router, addr, http.ServerOptions{})
+	defer {
+		srv.Close()
+	}
+	srv.Serve()
+}

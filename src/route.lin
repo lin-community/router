@@ -1,0 +1,132 @@
+// Route entries, match cache structures, and dispatch plan types.
+
+import std.http
+
+struct Route {
+	method: String
+	pattern: String
+	segs: List[PatSeg]
+	paramSlots: List[ParamSlot]
+	wildIdx: I64
+	wildName: String
+	middlewares: List[Middleware]
+	handler: Handler
+	chain: Handler
+	cachedMwLen: I64
+	cachedChain: Handler
+}
+
+struct NotFoundEntry {
+	handler: Handler
+	cachedMwLen: I64
+	cachedChain: Handler
+}
+
+struct CachedRouteMatch {
+	bestIdx: I64
+	methodNotAllowed: Bool
+	allowMethods: String
+	paramPairs: ?List[ParamPair]
+}
+
+struct PathCacheEntry {
+	normPath: String
+	reqSegs: List[String]
+	hasFirst: Bool
+	firstMethod: String
+	firstMatch: CachedRouteMatch
+	extraMatches: ?Map[String, CachedRouteMatch] = .None
+}
+
+/// Snapshot of the routing decision for one request, computed under the router cache lock.
+struct DispatchPlan {
+	normPath: String = "/"
+	rawQuery: String = ""
+	paramPairs: ?List[ParamPair] = .None
+	methodNotAllowed: Bool = false
+	allowMethods: String = ""
+	badRequest: Bool = false
+	chain: Handler
+}
+
+struct DispatchPlanBox {
+	val: DispatchPlan
+	panicked: Bool
+	panicMsg: String
+}
+
+const MAX_PATH_CACHE: I64 = 256
+const MAX_MATCHES_PER_PATH: I64 = 16
+
+fun ClearPathCache(cache: Map[String, PathCacheEntry]) {
+	if cache.Len() == 0 { return }
+	let keys = cache.Keys()
+	for k in keys {
+		_ = cache.Delete(k)
+	}
+}
+
+fun BuildParamPairsForRoute(route: Route, reqSegs: List[String]) -> ?List[ParamPair] {
+	let slots = route.paramSlots
+	let wildIdx = route.wildIdx
+	let wildName = route.wildName
+	let hasWild = wildIdx >= 0 && wildName != ""
+	if slots.Len() == 0 && !hasWild { return .None }
+	let rLen = reqSegs.Len()
+	let capacity = slots.Len() + (if hasWild { 1 } else { 0 })
+	let pairs: List[ParamPair] = List[ParamPair].WithCapacity(capacity)
+	var i = 0
+	for i < slots.Len() {
+		let slot = slots[i]
+		pairs.Push(ParamPair{ name: slot.name; value: reqSegs[slot.segIdx] })
+		i += 1
+	}
+	if hasWild {
+		let value = if wildIdx >= rLen {
+			""
+		} else if rLen - wildIdx == 1 {
+			reqSegs[wildIdx]
+		} else {
+			let sb = StringBuilder.New()
+			var k = wildIdx
+			for k < rLen {
+				if k > wildIdx {
+					sb.AppendByte(b'/')
+				}
+				sb.Append(reqSegs[k])
+				k += 1
+			}
+			sb.Build()
+		}
+		pairs.Push(ParamPair{ name: wildName; value: value })
+	}
+	.Some(pairs)
+}
+
+fun BuildParamsFromPairs(pairs: List[ParamPair]) -> Map[String, String] {
+	let params: Map[String, String] = [:]
+	for pair in pairs {
+		params.Set(pair.name, pair.value)
+	}
+	params
+}
+
+fun MakeRoute(method: String, pattern: String, middlewares: List[Middleware], handler: Handler) -> Route {
+	let segs = ParsePattern(pattern)
+	let n = segs.Len()
+	let wildIdx = if n > 0 && segs[n - 1].kind == SEG_WILDCARD { n - 1 } else { -1 }
+	let wildName = if wildIdx >= 0 { segs[wildIdx].text } else { "" }
+	Route{
+		method: method
+		pattern: pattern
+		segs: segs
+		paramSlots: ParseParamSlots(segs)
+		wildIdx: wildIdx
+		wildName: wildName
+		middlewares: middlewares
+		handler: handler
+		chain: ComposeChain(middlewares, handler)
+		cachedMwLen: -1
+		cachedChain: handler
+	}
+}

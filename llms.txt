@@ -15,9 +15,6 @@
 
 ## Module `src`
 Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
-- `pub type Handler = Func(Context)->http.Response` — Route handler function receiving a `Context` and returning an `http.Response`.
-- `pub type Middleware = Func(Context,Handler)->http.Response` — Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
-- `pub fun CleanPath(rawPath: String) -> String` — Normalizes a URL path by ensuring a leading `'/'`, collapsing repeated slashes, resolving `.` and `..` segments, and trimming trailing slashes (except root `"/"`).
 - `pub struct Context { pub req: http.Request pub path: String pub rawQuery: String pub params: Map[String,String] /* private fields */ }` — Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
 - `pub fun Context.New(req: http.Request) -> Context` — Constructs a `Context` from an `http.Request`, splitting and normalizing `req.path`.
 - `pub fun Context.Method(self) -> String` — Returns the uppercase HTTP request method (e.g. `"GET"`, `"POST"`).
@@ -31,11 +28,14 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
 - `pub fun Context.QueryParamOr(self, key: String, fallback: String) -> String` — Looks up the first query parameter matching `key` from `self.rawQuery`, returning `fallback` if absent.
 - `pub fun Context.QueryAll(self, key: String) -> List[String]` — Returns all decoded values associated with `key` in `self.rawQuery`.
 - `pub fun Context.HasQuery(self, key: String) -> Bool` — Returns `true` if `key` appears in `self.rawQuery`.
+- `pub type Handler = Func(Context)->http.Response` — Route handler function receiving a `Context` and returning an `http.Response`.
+- `pub type Middleware = Func(Context,Handler)->http.Response` — Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
 - `pub fun ApplyCorsHeaders(resp: http.Response, origin: String) -> http.Response` — Applies standard CORS response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`) onto `resp`.
 - `pub fun CorsResponse(origin: String) -> http.Response` — Creates a `204 No Content` CORS preflight response for `origin`.
 - `pub fun CorsMiddleware(origin: String) -> Middleware` — Returns a `Middleware` that handles CORS preflight `OPTIONS` requests and attaches CORS headers to all responses.
 - `pub fun StaticHeaders(headers: Map[String,String]) -> Middleware` — Returns a `Middleware` that sets static key-value headers on every downstream response.
 - `pub fun RecoverMiddleware() -> Middleware` — Returns a `Middleware` that recovers from downstream panics and converts them into `500 Internal Server Error` responses.
+- `pub fun CleanPath(rawPath: String) -> String` — Normalizes a URL path by ensuring a leading `'/'`, collapsing repeated slashes, resolving `.` and `..` segments, and trimming trailing slashes (except root `"/"`).
 - `pub struct Router { /* private fields */ }` — HTTP request router supporting static, `:param`, and `*wildcard` patterns, middleware chains, route groups, and sub-router mounting.
 - `pub fun Router.New() -> Router` — Creates an empty `Router` with the default `404 Not Found` handler.
 - `pub fun Router.Use(var self, mw: Middleware)` — Appends a middleware to this router (or to this `WithPrefix` / `WithMiddleware` group scope).

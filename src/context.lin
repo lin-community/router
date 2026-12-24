@@ -1,0 +1,264 @@
+// HTTP request routing `Context`, case-insensitive header lookup, and lazy query parsing.
+
+import std.http
+
+fun LookupHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
+	if let .Some(v) = hdrs.Get(name) {
+		return .Some(v)
+	}
+	for k, v in hdrs {
+		if AsciiEqualFold(k, name) { return .Some(v) }
+	}
+	.None
+}
+
+fun HasHeaderCI(hdrs: Map[String, String], name: String) -> Bool {
+	match LookupHeaderCI(hdrs, name) {
+		.Some(_) => true
+		.None => false
+	}
+}
+
+fun SetHeaderCI(hdrs: Map[String, String], name: String, val: String) {
+	let toRemove: List[String] = []
+	for k, _ in hdrs {
+		if k != name && AsciiEqualFold(k, name) {
+			toRemove.Push(k)
+		}
+	}
+	for k in toRemove {
+		_ = hdrs.Delete(k)
+	}
+	hdrs.Set(name, val)
+}
+
+fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
+	let q = if rawQuery.StartsWith("?") { rawQuery[1..rawQuery.Len()] } else { rawQuery }
+	if q.Len() == 0 {
+		let empty: List[struct(String, String)] = []
+		return empty
+	}
+	let out: List[struct(String, String)] = List[struct(String, String)].WithCapacity(CountByte(q, b'&') + 1)
+	var pos = 0
+	for pos <= q.Len() {
+		var amp = pos
+		for amp < q.Len() && q.ByteAt(amp) != b'&' {
+			amp += 1
+		}
+		let part = q[pos..amp]
+		pos = amp + 1
+		if part.Len() == 0 { continue }
+		let eq = IndexOfByte(part, b'=')
+		if eq < 0 {
+			out.Push(.(QueryUnescapeLossy(part), ""))
+		} else {
+			let k = QueryUnescapeLossy(part[0..eq])
+			let v = QueryUnescapeLossy(part[eq + 1..part.Len()])
+			out.Push(.(k, v))
+		}
+	}
+	out
+}
+
+fun LookupQueryFirst(rawQuery: String, key: String) -> ?String {
+	for pair in SplitQueryPairs(rawQuery) {
+		if pair.0 == key { return .Some(pair.1) }
+	}
+	.None
+}
+
+fun LookupQueryAll(rawQuery: String, key: String) -> List[String] {
+	let out: List[String] = []
+	for pair in SplitQueryPairs(rawQuery) {
+		if pair.0 == key {
+			out.Push(pair.1)
+		}
+	}
+	out
+}
+
+fun BuildQueryMap(rawQuery: String) -> Map[String, List[String]] {
+	let map: Map[String, List[String]] = [:]
+	for pair in SplitQueryPairs(rawQuery) {
+		match map.Get(pair.0) {
+			.Some(existing) => {
+				existing.Push(pair.1)
+			}
+			.None => {
+				let bucket: List[String] = List[String].WithCapacity(2)
+				bucket.Push(pair.1)
+				map.Set(pair.0, bucket)
+			}
+		}
+	}
+	map
+}
+
+struct QueryCache {
+	raw: String
+	values: Map[String, List[String]]
+}
+
+/// Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
+pub struct Context {
+	pub req: http.Request
+	pub path: String
+	pub rawQuery: String
+	pub params: Map[String, String]
+	lowerHeaders: Map[String, String] = [:]
+	queryCache: List[QueryCache] = []
+	internalAllow: String = ""
+}
+
+fun IsNormalizedHeaderKey(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 { return true }
+	let first = s.ByteAt(0)
+	if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
+		return false
+	}
+	let last = s.ByteAt(n - 1)
+	if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
+		return false
+	}
+	var i = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		if c >= b'A' && c <= b'Z' { return false }
+		i += 1
+	}
+	true
+}
+
+fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
+	if headers.Len() == 0 {
+		// Never alias the caller's map: middleware may populate `ctx.req.headers` later with
+		// mixed-case keys, and EffectiveLowerHeaders needs an empty cache to rebuild lazily.
+		let empty: Map[String, String] = [:]
+		return empty
+	}
+	// Fast path: all keys already lowercase and trimmed, reuse the map with zero allocations.
+	var allNormalized = true
+	for k, _ in headers {
+		if !IsNormalizedHeaderKey(k) {
+			allNormalized = false
+			break
+		}
+	}
+	if allNormalized { return headers }
+	let out: Map[String, String] = [:]
+	for k, v in headers {
+		out.Set(AsciiLower(TrimAsciiSpace(k)), v)
+	}
+	out
+}
+
+fun BuildContext(req: http.Request, normPath: String, rawQuery: String, params: Map[String, String]) -> Context {
+	Context{
+		req: req
+		path: normPath
+		rawQuery: rawQuery
+		params: params
+		lowerHeaders: BuildLowerHeaders(req.headers)
+		queryCache: []
+	}
+}
+
+def Context {
+	/// Constructs a `Context` from an `http.Request`, splitting and normalizing `req.path`.
+	pub fun New(req: http.Request) -> Context {
+		let sp = SplitPathAndQuery(req.path)
+		BuildContext(req, CleanPath(sp.0), sp.1, [:])
+	}
+
+	/// Returns the uppercase HTTP request method (e.g. `"GET"`, `"POST"`).
+	pub fun Method(self) -> String {
+		NormalizeMethod(self.req.method)
+	}
+
+	/// Returns the extracted path parameter for `key`, or `""` if absent.
+	pub fun Param(self, key: String) -> String {
+		self.params.GetOr(key, "")
+	}
+
+	/// Returns the extracted path parameter for `key`, or `fallback` if absent.
+	pub fun ParamOr(self, key: String, fallback: String) -> String {
+		self.params.GetOr(key, fallback)
+	}
+
+	/// Returns `true` if path parameter `key` was captured by the matched route.
+	pub fun HasParam(self, key: String) -> Bool {
+		self.params.Has(key)
+	}
+
+	fun EffectiveLowerHeaders(self) -> Map[String, String] {
+		if self.lowerHeaders.Len() == 0 && self.req.headers.Len() > 0 {
+			return BuildLowerHeaders(self.req.headers)
+		}
+		self.lowerHeaders
+	}
+
+	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `""` if absent.
+	pub fun Header(self, name: String) -> String {
+		self.EffectiveLowerHeaders().GetOr(AsciiLower(TrimAsciiSpace(name)), "")
+	}
+
+	/// Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `fallback` if absent.
+	pub fun HeaderOr(self, name: String, fallback: String) -> String {
+		self.EffectiveLowerHeaders().GetOr(AsciiLower(TrimAsciiSpace(name)), fallback)
+	}
+
+	/// Returns `true` if `self.req.headers` contains `name` (ASCII case-insensitive).
+	pub fun HasHeader(self, name: String) -> Bool {
+		self.EffectiveLowerHeaders().Has(AsciiLower(TrimAsciiSpace(name)))
+	}
+
+	fun QueryValues(self) -> Map[String, List[String]] {
+		if self.queryCache.Len() > 0 && self.queryCache[0].raw == self.rawQuery {
+			return self.queryCache[0].values
+		}
+		let parsed = BuildQueryMap(self.rawQuery)
+		let entry = QueryCache{ raw: self.rawQuery; values: parsed }
+		if self.queryCache.Len() > 0 {
+			self.queryCache.Clear()
+		}
+		self.queryCache.Push(entry)
+		parsed
+	}
+
+	/// Looks up the first query parameter matching `key` from `self.rawQuery` (decoding `+` and `%XX`), returning `""` if absent.
+	pub fun QueryParam(self, key: String) -> String {
+		self.QueryParamOr(key, "")
+	}
+
+	/// Looks up the first query parameter matching `key` from `self.rawQuery`, returning `fallback` if absent.
+	pub fun QueryParamOr(self, key: String, fallback: String) -> String {
+		match self.QueryValues().Get(key) {
+			.Some(vals) => {
+				if vals.Len() > 0 {
+					vals[0]
+				} else {
+					fallback
+				}
+			}
+			.None => fallback
+		}
+	}
+
+	/// Returns all decoded values associated with `key` in `self.rawQuery`.
+	pub fun QueryAll(self, key: String) -> List[String] {
+		match self.QueryValues().Get(key) {
+			.Some(src) => {
+				let copy: List[String] = List[String].WithCapacity(src.Len())
+				copy.AppendAll(src)
+				copy
+			}
+			.None => []
+		}
+	}
+
+	/// Returns `true` if `key` appears in `self.rawQuery`.
+	pub fun HasQuery(self, key: String) -> Bool {
+		self.QueryValues().Has(key)
+	}
+}
