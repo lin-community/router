@@ -1,16 +1,24 @@
 // ASCII case folding, trimming, byte search, and target splitting helpers.
 
 fun HexVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
-	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
 	-1
 }
 
 fun IndexOfByte(s: String, target: U8) -> I64 {
 	var i = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -35,7 +43,9 @@ fun TrimAsciiSpace(s: String) -> String {
 			break
 		}
 	}
-	if a == 0 && b == s.Len() { return s }
+	if a == 0 && b == s.Len() {
+		return s
+	}
 	s[a..b]
 }
 
@@ -50,7 +60,9 @@ fun AsciiUpper(s: String) -> String {
 		}
 		i += 1
 	}
-	if !hasLower { return s }
+	if !hasLower {
+		return s
+	}
 	let sb = StringBuilder.New()
 	var j = 0
 	for j < s.Len() {
@@ -76,7 +88,9 @@ fun AsciiLower(s: String) -> String {
 		}
 		i += 1
 	}
-	if !hasUpper { return s }
+	if !hasUpper {
+		return s
+	}
 	let sb = StringBuilder.New()
 	var j = 0
 	for j < s.Len() {
@@ -93,7 +107,9 @@ fun AsciiLower(s: String) -> String {
 
 fun AsciiEqualFold(a: String, b: String) -> Bool {
 	let n = a.Len()
-	if b.Len() != n { return false }
+	if b.Len() != n {
+		return false
+	}
 	var i = 0
 	for i < n {
 		var ca = a.ByteAt(i)
@@ -104,7 +120,9 @@ fun AsciiEqualFold(a: String, b: String) -> Bool {
 		if cb >= b'A' && cb <= b'Z' {
 			cb += 32
 		}
-		if ca != cb { return false }
+		if ca != cb {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -112,7 +130,9 @@ fun AsciiEqualFold(a: String, b: String) -> Bool {
 
 fun NormalizeMethod(method: String) -> String {
 	let m = AsciiUpper(TrimAsciiSpace(method))
-	if m == "ANY" { return "*" }
+	if m == "ANY" {
+		return "*"
+	}
 	m
 }
 
@@ -136,6 +156,8 @@ fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
 		target = target[0..hashIdx]
 	}
 	let qIdx = IndexOfByte(target, b'?')
-	if qIdx < 0 { return .(target, "") }
+	if qIdx < 0 {
+		return .(target, "")
+	}
 	.(target[0..qIdx], target[qIdx + 1..target.Len()])
 }

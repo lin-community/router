@@ -55,7 +55,7 @@ fun MethodNotAllowedFromContext(ctx: Context) -> http.Response {
 
 fun FinalizeHeadResponse(resp: http.Response) -> http.Response {
 	var out = resp
-	let noBodyStatus = out.status == 204 || out.status == 304 || out.status >= 100 && out.status < 200
+	let noBodyStatus = out.status == 204 || out.status == 304 || (out.status >= 100 && out.status < 200)
 	if !noBodyStatus && !HasHeaderCI(out.headers, "Content-Length") {
 		out.headers.Set("Content-Length", out.body.Len().ToString())
 	}

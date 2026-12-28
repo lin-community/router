@@ -59,7 +59,9 @@ const MAX_PATH_CACHE: I64 = 256
 const MAX_MATCHES_PER_PATH: I64 = 16
 
 fun ClearPathCache(cache: Map[String, PathCacheEntry]) {
-	if cache.Len() == 0 { return }
+	if cache.Len() == 0 {
+		return
+	}
 	let keys = cache.Keys()
 	for k in keys {
 		_ = cache.Delete(k)
@@ -71,7 +73,9 @@ fun BuildParamPairsForRoute(route: Route, reqSegs: List[String]) -> ?List[ParamP
 	let wildIdx = route.wildIdx
 	let wildName = route.wildName
 	let hasWild = wildIdx >= 0 && wildName != ""
-	if slots.Len() == 0 && !hasWild { return .None }
+	if slots.Len() == 0 && !hasWild {
+		return .None
+	}
 	let rLen = reqSegs.Len()
 	let capacity = slots.Len() + (if hasWild { 1 } else { 0 })
 	let pairs: List[ParamPair] = List[ParamPair].WithCapacity(capacity)
@@ -114,7 +118,11 @@ fun BuildParamsFromPairs(pairs: List[ParamPair]) -> Map[String, String] {
 fun MakeRoute(method: String, pattern: String, middlewares: List[Middleware], handler: Handler) -> Route {
 	let segs = ParsePattern(pattern)
 	let n = segs.Len()
-	let wildIdx = if n > 0 && segs[n - 1].kind == SEG_WILDCARD { n - 1 } else { -1 }
+	let wildIdx = if n > 0 && segs[n - 1].kind == SEG_WILDCARD {
+		n - 1
+	} else {
+		-1
+	}
 	let wildName = if wildIdx >= 0 { segs[wildIdx].text } else { "" }
 	Route{
 		method: method

@@ -7,7 +7,9 @@ fun LookupHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
 		return .Some(v)
 	}
 	for k, v in hdrs {
-		if AsciiEqualFold(k, name) { return .Some(v) }
+		if AsciiEqualFold(k, name) {
+			return .Some(v)
+		}
 	}
 	.None
 }
@@ -33,7 +35,11 @@ fun SetHeaderCI(hdrs: Map[String, String], name: String, val: String) {
 }
 
 fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
-	let q = if rawQuery.StartsWith("?") { rawQuery[1..rawQuery.Len()] } else { rawQuery }
+	let q = if rawQuery.StartsWith("?") {
+		rawQuery[1..rawQuery.Len()]
+	} else {
+		rawQuery
+	}
 	if q.Len() == 0 {
 		let empty: List[struct(String, String)] = []
 		return empty
@@ -47,7 +53,9 @@ fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
 		}
 		let part = q[pos..amp]
 		pos = amp + 1
-		if part.Len() == 0 { continue }
+		if part.Len() == 0 {
+			continue
+		}
 		let eq = IndexOfByte(part, b'=')
 		if eq < 0 {
 			out.Push(.(QueryUnescapeLossy(part), ""))
@@ -62,7 +70,9 @@ fun SplitQueryPairs(rawQuery: String) -> List[struct(String, String)] {
 
 fun LookupQueryFirst(rawQuery: String, key: String) -> ?String {
 	for pair in SplitQueryPairs(rawQuery) {
-		if pair.0 == key { return .Some(pair.1) }
+		if pair.0 == key {
+			return .Some(pair.1)
+		}
 	}
 	.None
 }
@@ -112,7 +122,9 @@ pub struct Context {
 
 fun IsNormalizedHeaderKey(s: String) -> Bool {
 	let n = s.Len()
-	if n == 0 { return true }
+	if n == 0 {
+		return true
+	}
 	let first = s.ByteAt(0)
 	if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
 		return false
@@ -124,7 +136,9 @@ fun IsNormalizedHeaderKey(s: String) -> Bool {
 	var i = 0
 	for i < n {
 		let c = s.ByteAt(i)
-		if c >= b'A' && c <= b'Z' { return false }
+		if c >= b'A' && c <= b'Z' {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -145,7 +159,9 @@ fun BuildLowerHeaders(headers: Map[String, String]) -> Map[String, String] {
 			break
 		}
 	}
-	if allNormalized { return headers }
+	if allNormalized {
+		return headers
+	}
 	let out: Map[String, String] = [:]
 	for k, v in headers {
 		out.Set(AsciiLower(TrimAsciiSpace(k)), v)
@@ -235,11 +251,7 @@ def Context {
 	pub fun QueryParamOr(self, key: String, fallback: String) -> String {
 		match self.QueryValues().Get(key) {
 			.Some(vals) => {
-				if vals.Len() > 0 {
-					vals[0]
-				} else {
-					fallback
-				}
+				if vals.Len() > 0 { vals[0] } else { fallback }
 			}
 			.None => fallback
 		}

@@ -3,12 +3,12 @@
 import std.http
 import std.net
 
-fun BindRouterServer(router: Router, addr: net.SocketAddr, opts: http.ServerOptions) -> Server ! http.HttpError {
+fun BindRouterServer(router: Router, addr: net.SocketAddr, opts: http.ServerConfig) -> Server ! http.HttpError {
 	let bound = try http.Server.Bind(addr, opts)
 	.Ok(Server{ inner: bound; router: router })
 }
 
-fun ServeOneRouter(router: Router, addr: net.SocketAddr, opts: http.ServerOptions) -> Unit ! http.HttpError {
+fun ServeOneRouter(router: Router, addr: net.SocketAddr, opts: http.ServerConfig) -> Unit ! http.HttpError {
 	var srv = try BindRouterServer(router, addr, opts)
 	defer {
 		srv.Close()
@@ -34,7 +34,7 @@ fun ServeRouter(router: Router, host: String, port: I64) -> Unit ! http.HttpErro
 			net.SocketAddr.New(resolved[0], sockPort)
 		}
 	}
-	var srv = try BindRouterServer(router, addr, http.ServerOptions{})
+	var srv = try BindRouterServer(router, addr, http.ServerConfig{})
 	defer {
 		srv.Close()
 	}

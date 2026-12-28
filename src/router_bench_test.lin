@@ -27,10 +27,10 @@ fun BenchRouterDispatchStaticRoute(b: ^testing.Bench) {
 	let canned = BenchCannedResponse()
 	r.Get("/static/hello", (_ctx: Context) => canned)
 	let req = BenchMakeReq("GET", "/static/hello")
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.status)
-	})
+	}
 }
 
 @Bench
@@ -39,10 +39,10 @@ fun BenchRouterDispatchParamRoute(b: ^testing.Bench) {
 	let canned = BenchCannedResponse()
 	r.Get("/users/:id", (_ctx: Context) => canned)
 	let req = BenchMakeReq("GET", "/users/12345")
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.status)
-	})
+	}
 }
 
 @Bench
@@ -58,10 +58,10 @@ fun BenchRouterDispatchMiddlewareChain(b: ^testing.Bench) {
 	r.Use((ctx: Context, next: Handler) => next(ctx))
 	r.Get("/users/:id", (_ctx: Context) => canned)
 	let req = BenchMakeReq("GET", "/users/12345?tag=lin")
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.status)
-	})
+	}
 }
 
 @Bench
@@ -75,10 +75,10 @@ fun BenchRouterDispatchStaticIndexed(b: ^testing.Bench) {
 	}
 	r.Get("/users/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id")))
 	let req = BenchMakeReq("GET", "/users/12345?tag=lin&page=2")
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.body.Len())
-	})
+	}
 }
 
 @Bench
@@ -86,10 +86,10 @@ fun BenchRouterDispatchNamedParam(b: ^testing.Bench) {
 	var r = Router.New()
 	r.Get("/users/:id/posts/:post", (ctx: Context) => http.Response.Ok(ctx.Param("id") + ctx.Param("post")))
 	let req = BenchMakeReq("GET", "/users/alice%20smith/posts/42?x=1&y=2")
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.body.Len())
-	})
+	}
 }
 
 @Bench
@@ -103,10 +103,10 @@ fun BenchRouterDispatchLowercaseHeaders(b: ^testing.Bench) {
 		headers: ["x-request-id": "req-42", "authorization": "token"]
 		body: ""
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = r.Dispatch(req)
 		b.Keep(resp.status)
-	})
+	}
 }
 
 @Bench
@@ -131,10 +131,10 @@ fun BenchRouterDispatchLargeTable300UniquePaths(b: ^testing.Bench) {
 		reqs.Push(BenchMakeReq("GET", "/api/v1/svc" + p.ToString() + "/item" + p.ToString()))
 		p += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		for req in reqs {
 			let resp = r.Dispatch(req)
 			b.Keep(resp.status)
 		}
-	})
+	}
 }

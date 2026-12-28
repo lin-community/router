@@ -31,9 +31,15 @@ fun TestStaticParamAndWildcardPriority(t: ^testing.Test) {
 	// Register from least specific to most specific to verify priority is order-independent.
 	r.Get("/*catchall", (ctx: Context) => http.Response.Ok("catchall:" + ctx.Param("catchall")))
 	r.Get("/files/*filepath", (ctx: Context) => http.Response.Ok("wild:" + ctx.Param("filepath")))
-	r.Get("/files/:name", (ctx: Context) => http.Response.Ok("param:" + ctx.Param("name") + ":" + ctx.ParamOr("missing", "fb")))
+	r.Get(
+		"/files/:name",
+		(ctx: Context) => http.Response.Ok("param:" + ctx.Param("name") + ":" + ctx.ParamOr("missing", "fb")),
+	)
 	r.Get("/files/latest", (_ctx: Context) => http.Response.Ok("static:latest"))
-	r.Get("/users/:id/:action", (ctx: Context) => http.Response.Ok("action:" + ctx.Param("id") + ":" + ctx.Param("action")))
+	r.Get(
+		"/users/:id/:action",
+		(ctx: Context) => http.Response.Ok("action:" + ctx.Param("id") + ":" + ctx.Param("action")),
+	)
 	r.Get("/users/:id/activate", (ctx: Context) => http.Response.Ok("activate:" + ctx.Param("id")))
 	r.Get("/users/me", (_ctx: Context) => http.Response.Ok("static:me"))
 	r.Get("/", (_ctx: Context) => http.Response.Ok("root"))
@@ -62,8 +68,16 @@ fun TestPathNormalizationQueryAndHeaders(t: ^testing.Test) {
 	var r = Router.New()
 	r.Get("/api/v1/users/:id", (ctx: Context) => {
 		let tags = ctx.QueryAll("tag")
-		let tagJoined = if tags.Len() == 2 { tags[0] + "," + tags[1] } else { "bad" }
-		let flagState = if ctx.HasQuery("flag") && ctx.QueryParamOr("flag", "x") == "" { "flag-empty" } else { "no-flag" }
+		let tagJoined = if tags.Len() == 2 {
+			tags[0] + "," + tags[1]
+		} else {
+			"bad"
+		}
+		let flagState = if ctx.HasQuery("flag") && ctx.QueryParamOr("flag", "x") == "" {
+			"flag-empty"
+		} else {
+			"no-flag"
+		}
 		let sb = StringBuilder.New()
 		sb.Append("path=")
 		sb.Append(ctx.path)
@@ -85,10 +99,18 @@ fun TestPathNormalizationQueryAndHeaders(t: ^testing.Test) {
 	})
 
 	let hdrs: Map[String, String] = ["x-api-key": "lin-secret", "Accept": "text/plain"]
-	let req = MakeReqWithHeaders("get", "/api//v1/./items/../users/99/?q=hello+world&tag=lin&tag=%E8%B7%AF%E7%94%B1&flag#frag", hdrs, "")
+	let req = MakeReqWithHeaders(
+		"get",
+		"/api//v1/./items/../users/99/?q=hello+world&tag=lin&tag=%E8%B7%AF%E7%94%B1&flag#frag",
+		hdrs,
+		"",
+	)
 	let resp = r.Dispatch(req)
 	t.Equal(resp.status, 200)
-	t.Equal(resp.body, "path=/api/v1/users/99|id=99|q=hello world|page=1|tags=lin,路由|flag-empty|key=lin-secret|missingHdr=none")
+	t.Equal(
+		resp.body,
+		"path=/api/v1/users/99|id=99|q=hello world|page=1|tags=lin,路由|flag-empty|key=lin-secret|missingHdr=none",
+	)
 }
 
 @Test
@@ -160,7 +182,9 @@ fun TestMethodNotAllowedAndCustomNotFound(t: ^testing.Test) {
 	t.Equal(default404.status, 404)
 
 	// Custom NotFound handler receives normalized path & query context.
-	r.SetNotFound((ctx: Context) => { http.Response.New(404, "Not Found", "custom404:" + ctx.path + ":" + ctx.QueryParam("from")) })
+	r.SetNotFound((ctx: Context) => {
+		http.Response.New(404, "Not Found", "custom404:" + ctx.path + ":" + ctx.QueryParam("from"))
+	})
 	let custom404 = r.Dispatch(MakeReq("GET", "/missing/page/?from=nav"))
 	t.Equal(custom404.status, 404)
 	t.Equal(custom404.body, "custom404:/missing/page:nav")
@@ -282,13 +306,15 @@ fun TestCombinedParamWildcardRouteOverrideAndContextPropagation(t: ^testing.Test
 
 	// Middleware mutating Context and forwarding enriched Context to downstream handler.
 	r.Use((ctx: Context, next: Handler) => {
-		var nextCtx = ctx
+		let nextCtx = ctx
 		nextCtx.params.Set("requestId", "req-001")
 		next(nextCtx)
 	})
 
 	// Combined :param + *wildcard route (e.g. GitHub-style blob path).
-	r.Get("/repos/:owner/:repo/blob/*filepath", (ctx: Context) => { http.Response.Ok(ctx.Param("owner") + "/" + ctx.Param("repo") + ":" + ctx.Param("filepath") + "#" + ctx.Param("requestId")) })
+	r.Get("/repos/:owner/:repo/blob/*filepath", (ctx: Context) => {
+		http.Response.Ok(ctx.Param("owner") + "/" + ctx.Param("repo") + ":" + ctx.Param("filepath") + "#" + ctx.Param("requestId"))
+	})
 
 	let blobResp = r.Dispatch(MakeReq("GET", "/repos/xcmrfc-thanos/router/blob/src/router.lin"))
 	t.Equal(blobResp.status, 200)
@@ -348,7 +374,10 @@ fun TestIndexUpsertGroupMountAndQueryCache(t: ^testing.Test) {
 	// 405 Allow must consider all registered methods for the path (not just request method)
 	let wrongMethod = r.Dispatch(MakeReq("DELETE", "/api/users/7"))
 	t.Equal(wrongMethod.status, 405)
-	t.Assert(wrongMethod.headers.GetOr("Allow", "") == "GET", "unexpected Allow: " + wrongMethod.headers.GetOr("Allow", ""))
+	t.Assert(
+		wrongMethod.headers.GetOr("Allow", "") == "GET",
+		"unexpected Allow: " + wrongMethod.headers.GetOr("Allow", ""),
+	)
 
 	// Mount sub-router into parent prefix
 	var sub = Router.New()
@@ -418,7 +447,9 @@ fun TestEmptyRequestHeadersMiddlewareMixedCaseLookup(t: ^testing.Test) {
 
 	// Existing behavior: non-empty mixed-case request headers are normalized case-insensitively.
 	var r2 = Router.New()
-	r2.Get("/mixed", (ctx: Context) => { http.Response.Ok(ctx.Header("x-request-id") + "|" + ctx.HeaderOr("X-Request-Id", "none")) })
+	r2.Get("/mixed", (ctx: Context) => {
+		http.Response.Ok(ctx.Header("x-request-id") + "|" + ctx.HeaderOr("X-Request-Id", "none"))
+	})
 	let mixedResp = r2.Dispatch(MakeReqWithHeaders("GET", "/mixed", ["X-Request-Id": "existing-7"], ""))
 	t.Equal(mixedResp.body, "existing-7|existing-7")
 }
@@ -555,7 +586,7 @@ fun TestPathCacheEncodedStaticDynamicMixedAndInvalidation(t: ^testing.Test) {
 	t.Equal(r.Dispatch(MakeReq("POST", "/late")).body, "late-post")
 	t.Equal(r.Dispatch(MakeReq("POST", "/late")).body, "late-post")
 
-	var root = Router.New()
+	let root = Router.New()
 	t.Equal(root.Dispatch(MakeReq("GET", "/g/deferred")).status, 404)
 	var group = root.WithPrefix("/g")
 	group.Get("/deferred", (_ctx: Context) => http.Response.Ok("group-late"))
@@ -603,7 +634,12 @@ fun TestRejectEncodedTraversalSeparatorsControlCharsAndMalformedEscapes(t: ^test
 	})
 	r.Get("/users/:name", (ctx: Context) => http.Response.Ok("user:" + ctx.Param("name")))
 
-	let badPaths: List[String] = ["/files/%2e%2e/etc/passwd", "/files/%2E%2E/etc/passwd", "/files/.%2e/etc/passwd", "/files/%2e/etc/passwd", "/files/%2fetc", "/files/a%2Fb", "/files/%5cetc", "/files/a\\b", "/files/%00", "/files/a%00b", "/files/a%0db", "/files/a%7fb", "/files/%ZZ", "/files/%2", "/files/%", "/files/%2e%2e/../ok", "/files/%ZZ/../ok"]
+	let badPaths: List[String] = [
+		"/files/%2e%2e/etc/passwd", "/files/%2E%2E/etc/passwd", "/files/.%2e/etc/passwd",
+		"/files/%2e/etc/passwd", "/files/%2fetc", "/files/a%2Fb", "/files/%5cetc", "/files/a\\b",
+		"/files/%00", "/files/a%00b", "/files/a%0db", "/files/a%7fb", "/files/%ZZ", "/files/%2",
+		"/files/%", "/files/%2e%2e/../ok", "/files/%ZZ/../ok",
+	]
 	for p in badPaths {
 		let resp = r.Dispatch(MakeReq("GET", p))
 		t.Equal(resp.status, 400)
@@ -636,10 +672,13 @@ fun TestRouterHttpServerBindAndServeOne(t: ^testing.Test) {
 		}
 		resp
 	})
-	r.Get("/bind/:id", (ctx: Context) => http.Response.Ok(ctx.Param("id") + "|" + ctx.QueryParam("q") + "|" + ctx.Header("x-probe")))
+	r.Get(
+		"/bind/:id",
+		(ctx: Context) => http.Response.Ok(ctx.Param("id") + "|" + ctx.QueryParam("q") + "|" + ctx.Header("x-probe")),
+	)
 
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
-	var srv = match r.Bind(addr, http.ServerOptions{}) {
+	var srv = match r.Bind(addr, http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("Router.Bind failed: " + e.ToString())
@@ -988,7 +1027,10 @@ fun TestTrieWildcardOptionalAndAllowAcrossBranches(t: ^testing.Test) {
 	t.Equal(denied.headers.GetOr("Allow", ""), "DELETE, GET, POST")
 
 	var opt = Router.New()
-	opt.Get("/opt/:id/*rest", (ctx: Context) => http.Response.Ok("id:" + ctx.Param("id") + "|rest=" + ctx.Param("rest")))
+	opt.Get(
+		"/opt/:id/*rest",
+		(ctx: Context) => http.Response.Ok("id:" + ctx.Param("id") + "|rest=" + ctx.Param("rest")),
+	)
 	t.Equal(opt.Dispatch(MakeReq("GET", "/opt/5")).body, "id:5|rest=")
 	t.Equal(opt.Dispatch(MakeReq("GET", "/opt/5/a/b")).body, "id:5|rest=a/b")
 }
@@ -1033,8 +1075,14 @@ fun TestLargeRouteTableStaticParamWildcardDispatch(t: ^testing.Test) {
 	for i < 120 {
 		let idx = i
 		r.Get("/api/v1/svc" + i.ToString() + "/status", (_ctx: Context) => http.Response.Ok("static:" + idx.ToString()))
-		r.Get("/api/v1/svc" + i.ToString() + "/:id", (ctx: Context) => http.Response.Ok("param:" + idx.ToString() + ":" + ctx.Param("id")))
-		r.Get("/files" + i.ToString() + "/*rest", (ctx: Context) => http.Response.Ok("wild:" + idx.ToString() + ":" + ctx.Param("rest")))
+		r.Get(
+			"/api/v1/svc" + i.ToString() + "/:id",
+			(ctx: Context) => http.Response.Ok("param:" + idx.ToString() + ":" + ctx.Param("id")),
+		)
+		r.Get(
+			"/files" + i.ToString() + "/*rest",
+			(ctx: Context) => http.Response.Ok("wild:" + idx.ToString() + ":" + ctx.Param("rest")),
+		)
 		i += 1
 	}
 	t.Equal(r.RouteCount(), 360)

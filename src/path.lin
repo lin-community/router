@@ -33,17 +33,23 @@ fun PathUnescapeStrict(s: String) -> String ! String {
 		}
 		i += 1
 	}
-	if !hasPct { return .Ok(s) }
+	if !hasPct {
+		return .Ok(s)
+	}
 	let sb = StringBuilder.New()
 	var j = 0
 	for j < n {
 		let b = s.ByteAt(j)
 		if b == b'%' {
-			if j + 2 >= n { return .Err("incomplete percent-encoding in path") }
+			if j + 2 >= n {
+				return .Err("incomplete percent-encoding in path")
+			}
 			let hi = HexVal(s.ByteAt(j + 1))
 			let lo = HexVal(s.ByteAt(j + 2))
-			if hi < 0 || lo < 0 { return .Err("invalid percent-encoding in path") }
-			let dec = (hi << 4 | lo) as U8
+			if hi < 0 || lo < 0 {
+				return .Err("invalid percent-encoding in path")
+			}
+			let dec = ((hi << 4) | lo) as U8
 			if dec < 0x20 as U8 || dec == 0x7F as U8 || dec == b'/' || dec == b'\\' {
 				return .Err("forbidden percent-encoded character in path")
 			}
@@ -67,7 +73,9 @@ fun NormalizeAndDecodePathSlow(rawPath: String) -> struct(String, List[String]) 
 		for i < n && rawPath.ByteAt(i) == b'/' {
 			i += 1
 		}
-		if i >= n { break }
+		if i >= n {
+			break
+		}
 		var j = i
 		for j < n && rawPath.ByteAt(j) != b'/' {
 			j += 1
@@ -95,7 +103,9 @@ fun NormalizeAndDecodePathSlow(rawPath: String) -> struct(String, List[String]) 
 		}
 		i = j
 	}
-	if rawStack.Len() == 0 { return .Ok(.("/", decodedStack)) }
+	if rawStack.Len() == 0 {
+		return .Ok(.("/", decodedStack))
+	}
 	let sb = StringBuilder.New()
 	for seg in rawStack {
 		sb.AppendByte(b'/')
@@ -115,7 +125,9 @@ fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! St
 	if n > 1 && rawPath.ByteAt(n - 1) == b'/' {
 		return NormalizeAndDecodePathSlow(rawPath)
 	}
-	if n == 1 { return .Ok(.("/", List[String].New())) }
+	if n == 1 {
+		return .Ok(.("/", List[String].New()))
+	}
 	let decodedStack: List[String] = List[String].WithCapacity(CountByte(rawPath, b'/'))
 	var i = 1
 	for i < n {
@@ -132,7 +144,9 @@ fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! St
 			return .Err("encoded dot segment in path")
 		}
 		decodedStack.Push(decoded)
-		if j >= n { break }
+		if j >= n {
+			break
+		}
 		if j + 1 >= n || rawPath.ByteAt(j + 1) == b'/' {
 			return NormalizeAndDecodePathSlow(rawPath)
 		}
@@ -142,7 +156,9 @@ fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! St
 }
 
 fun PathUnescapeLossy(s: String) -> String {
-	if IndexOfByte(s, b'%') < 0 { return s }
+	if IndexOfByte(s, b'%') < 0 {
+		return s
+	}
 	let sb = StringBuilder.New()
 	var i = 0
 	for i < s.Len() {
@@ -151,7 +167,7 @@ fun PathUnescapeLossy(s: String) -> String {
 			let hi = HexVal(s.ByteAt(i + 1))
 			let lo = HexVal(s.ByteAt(i + 2))
 			if hi >= 0 && lo >= 0 {
-				sb.AppendByte((hi << 4 | lo) as U8)
+				sb.AppendByte(((hi << 4) | lo) as U8)
 				i += 3
 				continue
 			}
@@ -163,7 +179,9 @@ fun PathUnescapeLossy(s: String) -> String {
 }
 
 fun QueryUnescapeLossy(s: String) -> String {
-	if IndexOfByte(s, b'%') < 0 && IndexOfByte(s, b'+') < 0 { return s }
+	if IndexOfByte(s, b'%') < 0 && IndexOfByte(s, b'+') < 0 {
+		return s
+	}
 	let sb = StringBuilder.New()
 	var i = 0
 	for i < s.Len() {
@@ -175,7 +193,7 @@ fun QueryUnescapeLossy(s: String) -> String {
 			let hi = HexVal(s.ByteAt(i + 1))
 			let lo = HexVal(s.ByteAt(i + 2))
 			if hi >= 0 && lo >= 0 {
-				sb.AppendByte((hi << 4 | lo) as U8)
+				sb.AppendByte(((hi << 4) | lo) as U8)
 				i += 3
 			} else {
 				sb.AppendByte(b)
@@ -198,7 +216,9 @@ pub fun CleanPath(rawPath: String) -> String {
 		for i < n && rawPath.ByteAt(i) == b'/' {
 			i += 1
 		}
-		if i >= n { break }
+		if i >= n {
+			break
+		}
 		var j = i
 		for j < n && rawPath.ByteAt(j) != b'/' {
 			j += 1
@@ -218,7 +238,9 @@ pub fun CleanPath(rawPath: String) -> String {
 		}
 		i = j
 	}
-	if stack.Len() == 0 { return "/" }
+	if stack.Len() == 0 {
+		return "/"
+	}
 	let sb = StringBuilder.New()
 	for seg in stack {
 		sb.AppendByte(b'/')
@@ -235,7 +257,9 @@ fun SplitSegments(normPath: String) -> List[String] {
 		for i < n && normPath.ByteAt(i) == b'/' {
 			i += 1
 		}
-		if i >= n { break }
+		if i >= n {
+			break
+		}
 		var j = i
 		for j < n && normPath.ByteAt(j) != b'/' {
 			j += 1
@@ -249,8 +273,12 @@ fun SplitSegments(normPath: String) -> List[String] {
 fun JoinPattern(prefix: String, pattern: String) -> String {
 	let np = CleanPath(prefix)
 	let ns = CleanPath(pattern)
-	if np == "/" { return ns }
-	if ns == "/" { return np }
+	if np == "/" {
+		return ns
+	}
+	if ns == "/" {
+		return np
+	}
 	np + ns
 }
 
@@ -287,26 +315,36 @@ fun DecodeSegmentsStrict(rawSegs: List[String]) -> List[String] ! String {
 fun MatchSegmentsFast(patSegs: List[PatSeg], reqSegs: List[String]) -> Bool {
 	let pLen = patSegs.Len()
 	let rLen = reqSegs.Len()
-	if pLen == 0 { return rLen == 0 }
+	if pLen == 0 {
+		return rLen == 0
+	}
 
 	let hasWild = patSegs[pLen - 1].kind == SEG_WILDCARD
 	if hasWild {
 		let wIdx = pLen - 1
-		if rLen < wIdx { return false }
+		if rLen < wIdx {
+			return false
+		}
 		var i = 0
 		for i < wIdx {
 			let ps = patSegs[i]
-			if ps.kind == SEG_STATIC && ps.text != reqSegs[i] { return false }
+			if ps.kind == SEG_STATIC && ps.text != reqSegs[i] {
+				return false
+			}
 			i += 1
 		}
 		return true
 	}
 
-	if pLen != rLen { return false }
+	if pLen != rLen {
+		return false
+	}
 	var i = 0
 	for i < pLen {
 		let ps = patSegs[i]
-		if ps.kind == SEG_STATIC && ps.text != reqSegs[i] { return false }
+		if ps.kind == SEG_STATIC && ps.text != reqSegs[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -317,7 +355,9 @@ fun BuildParams(patSegs: List[PatSeg], reqSegs: List[String]) -> Map[String, Str
 	let params: Map[String, String] = [:]
 	let pLen = patSegs.Len()
 	let rLen = reqSegs.Len()
-	if pLen == 0 { return params }
+	if pLen == 0 {
+		return params
+	}
 	let hasWild = patSegs[pLen - 1].kind == SEG_WILDCARD
 	if hasWild {
 		let wIdx = pLen - 1
@@ -360,12 +400,16 @@ fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, 
 		.Ok(d) => d
 		.Err(_) => return .None
 	}
-	if !MatchSegmentsFast(patSegs, decoded) { return .None }
+	if !MatchSegmentsFast(patSegs, decoded) {
+		return .None
+	}
 	.Some(BuildParams(patSegs, decoded))
 }
 
 fun EffectiveSegKind(segs: List[PatSeg], idx: I64) -> I64 {
-	if idx < segs.Len() { return segs[idx].kind }
+	if idx < segs.Len() {
+		return segs[idx].kind
+	}
 	SEG_WILDCARD
 }
 
@@ -379,20 +423,32 @@ fun CompareSpecificity(a: List[PatSeg], b: List[PatSeg], rLen: I64) -> I64 {
 	for i < rLen {
 		let ka = EffectiveSegKind(a, i)
 		let kb = EffectiveSegKind(b, i)
-		if ka != kb { return ka - kb }
+		if ka != kb {
+			return ka - kb
+		}
 		i += 1
 	}
 	let wa = EndsWithWildcard(a)
 	let wb = EndsWithWildcard(b)
-	if !wa && wb { return 1 }
-	if wa && !wb { return -1 }
+	if !wa && wb {
+		return 1
+	}
+	if wa && !wb {
+		return -1
+	}
 	0
 }
 
 fun MethodMatchRank(routeMethod: String, reqMethod: String) -> I64 {
-	if routeMethod == reqMethod { return 3 }
-	if reqMethod == "HEAD" && routeMethod == "GET" { return 2 }
-	if routeMethod == "*" { return 1 }
+	if routeMethod == reqMethod {
+		return 3
+	}
+	if reqMethod == "HEAD" && routeMethod == "GET" {
+		return 2
+	}
+	if routeMethod == "*" {
+		return 1
+	}
 	0
 }
 

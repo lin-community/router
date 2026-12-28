@@ -29,11 +29,13 @@ def Router {
 			routes: []
 			middlewares: []
 			groupMiddlewares: []
-			notFoundBox: [NotFoundEntry{
-				handler: DefaultNotFound
-				cachedMwLen: -1
-				cachedChain: DefaultNotFound
-			}]
+			notFoundBox: [
+				NotFoundEntry{
+					handler: DefaultNotFound
+					cachedMwLen: -1
+					cachedChain: DefaultNotFound
+				},
+			]
 			prefix: "/"
 			isGroup: false
 			trieStatic: [[:]]
@@ -49,13 +51,13 @@ def Router {
 
 	pub fun Use(var self, mw: Middleware) {
 		let s = self
-		s.cacheMu.With((_) => {
+		s.cacheMu.With { _ =>
 			if s.isGroup {
 				s.groupMiddlewares.Push(mw)
 			} else {
 				s.middlewares.Push(mw)
 			}
-		})
+		}
 	}
 
 	/// Returns a scoped `Router` view sharing this router's route table under `prefix`, isolating group middlewares.
@@ -116,7 +118,9 @@ def Router {
 
 	pub fun SetNotFound(var self, handler: (Context) -> http.Response) {
 		let s = self
-		s.cacheMu.With((_) => { s.notFoundBox.Set(0, NotFoundEntry{ handler: handler; cachedMwLen: -1; cachedChain: handler }) })
+		s.cacheMu.With { _ =>
+			s.notFoundBox.Set(0, NotFoundEntry{ handler: handler; cachedMwLen: -1; cachedChain: handler })
+		}
 	}
 
 	fun AddTrieNode(self) -> I64 {
@@ -170,7 +174,7 @@ def Router {
 		// Route table mutations share the cache lock with `Dispatch`: clearing `pathCache` and
 		// updating the route/trie tables must be atomic with respect to concurrent matching.
 		let s = self
-		s.cacheMu.With((_) => {
+		s.cacheMu.With { _ =>
 			ClearPathCache(s.pathCache)
 			var existing: I64 = -1
 			var i = 0
@@ -190,7 +194,7 @@ def Router {
 				s.routes.Push(route)
 				s.InsertRouteIndex(idx, route)
 			}
-		})
+		}
 	}
 
 	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
@@ -274,7 +278,9 @@ def Router {
 	fun FindBestRoute(self, node: I64, segs: List[String], segIdx: I64, reqMethod: String) -> I64 {
 		if segIdx >= segs.Len() {
 			let terminalIdx = self.LookupMethodAt(self.trieTerminal[node], reqMethod)
-			if terminalIdx >= 0 { return terminalIdx }
+			if terminalIdx >= 0 {
+				return terminalIdx
+			}
 			return self.LookupMethodAt(self.trieWild[node], reqMethod)
 		}
 		let seg = segs[segIdx]
@@ -282,12 +288,16 @@ def Router {
 		// previous lexicographic segment-kind comparator.
 		if let .Some(child) = self.trieStatic[node].Get(seg) {
 			let found = self.FindBestRoute(child, segs, segIdx + 1, reqMethod)
-			if found >= 0 { return found }
+			if found >= 0 {
+				return found
+			}
 		}
 		let paramChild = self.trieParam[node]
 		if paramChild >= 0 {
 			let found = self.FindBestRoute(paramChild, segs, segIdx + 1, reqMethod)
-			if found >= 0 { return found }
+			if found >= 0 {
+				return found
+			}
 		}
 		self.LookupMethodAt(self.trieWild[node], reqMethod)
 	}
@@ -320,8 +330,10 @@ def Router {
 	fun AllowedMethodsFor(self, reqSegs: List[String]) -> String {
 		let allowed: Map[String, Bool] = [:]
 		self.CollectAllowedMethods(0, reqSegs, 0, allowed)
-		if allowed.Len() == 0 { return "" }
-		var methods = allowed.Keys()
+		if allowed.Len() == 0 {
+			return ""
+		}
+		let methods = allowed.Keys()
 		methods.Sort()
 		let sb = StringBuilder.New()
 		var i = 0
@@ -468,7 +480,10 @@ def Router {
 			let nf = self.notFoundBox[0]
 			if nf.cachedMwLen != mwsLen {
 				let composed = ComposeChain(self.middlewares, nf.handler)
-				self.notFoundBox.Set(0, NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed })
+				self.notFoundBox.Set(
+					0,
+					NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed },
+				)
 				composed
 			} else {
 				nf.cachedChain
@@ -496,10 +511,10 @@ def Router {
 		}
 		// Cache reads/writes are serialized because `std.http.Serve` dispatches each connection
 		// on its own spawned task; user handlers run outside the lock.
-		self.cacheMu.With((_) => {
-			// `Mutex.With` does not unlock on panic unwind, so catch any unexpected panic
-			// while holding the lock and rethrow it after the lock is released.
+		self.cacheMu.With { _ =>
 			match recover {
+				// `Mutex.With` does not unlock on panic unwind, so catch any unexpected panic
+				// while holding the lock and rethrow it after the lock is released.
 				planBox.val = self.ComputeDispatchPlan(req, reqMethod)
 			} {
 				.Ok(_) => {
@@ -510,7 +525,7 @@ def Router {
 					planBox.panicMsg = msg
 				}
 			}
-		})
+		}
 		if planBox.panicked {
 			panic planBox.panicMsg
 		}
@@ -535,12 +550,12 @@ def Router {
 	}
 
 	/// Binds a std.http v2 server on `addr` with `opts`, returning a router-aware server handle.
-	pub fun Bind(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Server ! http.HttpError {
+	pub fun Bind(self, addr: net.SocketAddr, opts: http.ServerConfig) -> Server ! http.HttpError {
 		BindRouterServer(self, addr, opts)
 	}
 
 	/// Binds on `addr` and accepts/dispatches a single HTTP/1.1 connection, closing the listener on return.
-	pub fun ServeOne(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Unit ! http.HttpError {
+	pub fun ServeOne(self, addr: net.SocketAddr, opts: http.ServerConfig) -> Unit ! http.HttpError {
 		ServeOneRouter(self, addr, opts)
 	}
 
