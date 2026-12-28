@@ -108,7 +108,7 @@ fun BuildParamPairsForRoute(route: Route, reqSegs: List[String]) -> ?List[ParamP
 }
 
 fun BuildParamsFromPairs(pairs: List[ParamPair]) -> Map[String, String] {
-	let params: Map[String, String] = [:]
+	let params: Map[String, String] = Map[String, String].WithCapacity(pairs.Len())
 	for pair in pairs {
 		params.Set(pair.name, pair.value)
 	}

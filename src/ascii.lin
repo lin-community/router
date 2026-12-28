@@ -1,5 +1,6 @@
 // ASCII case folding, trimming, byte search, and target splitting helpers.
 
+@NoGC
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -13,13 +14,20 @@ fun HexVal(b: U8) -> I64 {
 	-1
 }
 
+@NoGC
 fun IndexOfByte(s: String, target: U8) -> I64 {
-	var i = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == target {
-			return i
+	let n = s.Len()
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				if *(sp + i) == target {
+					return i
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	-1
 }
@@ -105,30 +113,43 @@ fun AsciiLower(s: String) -> String {
 	sb.Build()
 }
 
+@NoGC
 fun AsciiEqualFold(a: String, b: String) -> Bool {
 	let n = a.Len()
 	if b.Len() != n {
 		return false
 	}
-	var i = 0
-	for i < n {
-		var ca = a.ByteAt(i)
-		var cb = b.ByteAt(i)
-		if ca >= b'A' && ca <= b'Z' {
-			ca += 32
+	fixed (a) {
+		fixed (b) {
+			unsafe {
+				let ap = a.AsPtr()
+				let bp = b.AsPtr()
+				var i = 0
+				for i < n {
+					var ca = *(ap + i)
+					var cb = *(bp + i)
+					if ca >= b'A' && ca <= b'Z' {
+						ca += 32
+					}
+					if cb >= b'A' && cb <= b'Z' {
+						cb += 32
+					}
+					if ca != cb {
+						return false
+					}
+					i += 1
+				}
+			}
 		}
-		if cb >= b'A' && cb <= b'Z' {
-			cb += 32
-		}
-		if ca != cb {
-			return false
-		}
-		i += 1
 	}
 	true
 }
 
 fun NormalizeMethod(method: String) -> String {
+	if method == "GET" || method == "POST" || method == "PUT" || method == "DELETE" ||
+			method == "PATCH" || method == "HEAD" || method == "OPTIONS" || method == "*" {
+		return method
+	}
 	let m = AsciiUpper(TrimAsciiSpace(method))
 	if m == "ANY" {
 		return "*"
@@ -136,28 +157,51 @@ fun NormalizeMethod(method: String) -> String {
 	m
 }
 
+@NoGC
 fun CountByte(s: String, target: U8) -> I64 {
 	var count: I64 = 0
-	var i = 0
 	let n = s.Len()
-	for i < n {
-		if s.ByteAt(i) == target {
-			count += 1
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				if *(sp + i) == target {
+					count += 1
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	count
 }
 
 fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
-	var target = rawTarget
-	let hashIdx = IndexOfByte(target, b'#')
-	if hashIdx >= 0 {
-		target = target[0..hashIdx]
+	let n = rawTarget.Len()
+	var qIdx: I64 = -1
+	var endIdx: I64 = n
+	fixed (rawTarget) {
+		unsafe {
+			let sp = rawTarget.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b'#' {
+					endIdx = i
+					break
+				}
+				if b == b'?' && qIdx < 0 {
+					qIdx = i
+				}
+				i += 1
+			}
+		}
 	}
-	let qIdx = IndexOfByte(target, b'?')
 	if qIdx < 0 {
-		return .(target, "")
+		if endIdx == n {
+			return .(rawTarget, "")
+		}
+		return .(rawTarget[0..endIdx], "")
 	}
-	.(target[0..qIdx], target[qIdx + 1..target.Len()])
+	.(rawTarget[0..qIdx], rawTarget[qIdx + 1..endIdx])
 }

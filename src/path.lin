@@ -22,16 +22,21 @@ struct ParamPair {
 fun PathUnescapeStrict(s: String) -> String ! String {
 	let n = s.Len()
 	var hasPct = false
-	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'/' || b == b'\\' {
-			return .Err("invalid character in path segment")
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b < 0x20 as U8 || b == 0x7F as U8 || b == b'/' || b == b'\\' {
+					return .Err("invalid character in path segment")
+				}
+				if b == b'%' {
+					hasPct = true
+				}
+				i += 1
+			}
 		}
-		if b == b'%' {
-			hasPct = true
-		}
-		i += 1
 	}
 	if !hasPct {
 		return .Ok(s)
@@ -128,7 +133,7 @@ fun NormalizeAndDecodePath(rawPath: String) -> struct(String, List[String]) ! St
 	if n == 1 {
 		return .Ok(.("/", List[String].New()))
 	}
-	let decodedStack: List[String] = List[String].WithCapacity(CountByte(rawPath, b'/'))
+	let decodedStack: List[String] = List[String].WithCapacity(6)
 	var i = 1
 	for i < n {
 		var j = i
@@ -406,6 +411,7 @@ fun MatchSegments(patSegs: List[PatSeg], reqSegs: List[String]) -> ?Map[String, 
 	.Some(BuildParams(patSegs, decoded))
 }
 
+@NoGC
 fun EffectiveSegKind(segs: List[PatSeg], idx: I64) -> I64 {
 	if idx < segs.Len() {
 		return segs[idx].kind
@@ -413,11 +419,13 @@ fun EffectiveSegKind(segs: List[PatSeg], idx: I64) -> I64 {
 	SEG_WILDCARD
 }
 
+@NoGC
 fun EndsWithWildcard(segs: List[PatSeg]) -> Bool {
 	let n = segs.Len()
 	n > 0 && segs[n - 1].kind == SEG_WILDCARD
 }
 
+@NoGC
 fun CompareSpecificity(a: List[PatSeg], b: List[PatSeg], rLen: I64) -> I64 {
 	var i = 0
 	for i < rLen {
@@ -439,6 +447,7 @@ fun CompareSpecificity(a: List[PatSeg], b: List[PatSeg], rLen: I64) -> I64 {
 	0
 }
 
+@NoGC
 fun MethodMatchRank(routeMethod: String, reqMethod: String) -> I64 {
 	if routeMethod == reqMethod {
 		return 3
