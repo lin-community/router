@@ -9,6 +9,8 @@ struct Route {
 	paramSlots: List[ParamSlot]
 	wildIdx: I64
 	wildName: String
+	isStatic: Bool
+	staticPath: String
 	middlewares: List[Middleware]
 	handler: Handler
 	chain: Handler
@@ -124,13 +126,22 @@ fun MakeRoute(method: String, pattern: String, middlewares: List[Middleware], ha
 		-1
 	}
 	let wildName = if wildIdx >= 0 { segs[wildIdx].text } else { "" }
+	let paramSlots = ParseParamSlots(segs)
+	let isStatic = paramSlots.Len() == 0 && wildIdx < 0
+	let staticPath = if isStatic {
+		BuildCanonicalStaticPath(segs)
+	} else {
+		""
+	}
 	Route{
 		method: method
 		pattern: pattern
 		segs: segs
-		paramSlots: ParseParamSlots(segs)
+		paramSlots: paramSlots
 		wildIdx: wildIdx
 		wildName: wildName
+		isStatic: isStatic
+		staticPath: staticPath
 		middlewares: middlewares
 		handler: handler
 		chain: ComposeChain(middlewares, handler)

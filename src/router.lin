@@ -11,12 +11,15 @@ pub struct Router {
 	notFoundBox: List[NotFoundEntry]
 	prefix: String
 	isGroup: Bool
-	// Precompiled segment trie shared by all scoped views of this router.
+	// Precompiled segment trie + O(1) exact static table shared by all scoped views of this router.
 	// Node 0 is the root; the parallel lists grow in lockstep under `cacheMu`.
+	staticRoutes: Map[String, Map[String, I64]]
 	trieStatic: List[Map[String, I64]]
 	trieParam: List[I64]
+	trieParamNames: List[Map[String, String]]
 	trieTerminal: List[Map[String, I64]]
 	trieWild: List[Map[String, I64]]
+	trieWildNames: List[Map[String, String]]
 	notAllowedCache: List[NotFoundEntry] = []
 	pathCache: Map[String, PathCacheEntry] = [:]
 	cacheMu: Mutex[Bool]
@@ -38,10 +41,13 @@ def Router {
 			]
 			prefix: "/"
 			isGroup: false
+			staticRoutes: [:]
 			trieStatic: [[:]]
 			trieParam: [-1]
+			trieParamNames: [[:]]
 			trieTerminal: [[:]]
 			trieWild: [[:]]
+			trieWildNames: [[:]]
 			pathCache: [:]
 			cacheMu: Mutex[Bool].New(false)
 		}
@@ -70,10 +76,13 @@ def Router {
 			notFoundBox: self.notFoundBox
 			prefix: JoinPattern(self.prefix, prefix)
 			isGroup: true
+			staticRoutes: self.staticRoutes
 			trieStatic: self.trieStatic
 			trieParam: self.trieParam
+			trieParamNames: self.trieParamNames
 			trieTerminal: self.trieTerminal
 			trieWild: self.trieWild
+			trieWildNames: self.trieWildNames
 			pathCache: self.pathCache
 			cacheMu: self.cacheMu
 		}
@@ -91,26 +100,42 @@ def Router {
 			notFoundBox: self.notFoundBox
 			prefix: self.prefix
 			isGroup: true
+			staticRoutes: self.staticRoutes
 			trieStatic: self.trieStatic
 			trieParam: self.trieParam
+			trieParamNames: self.trieParamNames
 			trieTerminal: self.trieTerminal
 			trieWild: self.trieWild
+			trieWildNames: self.trieWildNames
 			pathCache: self.pathCache
 			cacheMu: self.cacheMu
 		}
 	}
 
-	/// Mounts all routes and middlewares from `sub` under `prefix` on this router.
-
-	pub fun Mount(var self, prefix: String, sub: Router) {
+	/// Mounts all routes and middlewares from `sub` under `prefix` on this router, returning an error on pattern conflict.
+	pub fun TryMount(var self, prefix: String, sub: Router) -> Unit ! RouteError {
 		let basePrefix = JoinPattern(self.prefix, prefix)
 		// Snapshot the source routes so mounting a router into itself terminates.
 		let subRoutes: List[Route] = List[Route].WithCapacity(sub.routes.Len())
 		subRoutes.AppendAll(sub.routes)
+		let prepared: List[Route] = List[Route].WithCapacity(subRoutes.Len())
 		for rt in subRoutes {
 			let fullPattern = JoinPattern(basePrefix, rt.pattern)
+			try ValidatePattern(fullPattern)
 			let combinedMws = ConcatMiddlewares3(self.groupMiddlewares, sub.middlewares, rt.middlewares)
-			self.UpsertRoute(MakeRoute(rt.method, fullPattern, combinedMws, rt.handler))
+			prepared.Push(MakeRoute(rt.method, fullPattern, combinedMws, rt.handler))
+		}
+		for route in prepared {
+			try self.TryUpsertRoute(route)
+		}
+		.Ok(.())
+	}
+
+	/// Mounts all routes and middlewares from `sub` under `prefix` on this router.
+	pub fun Mount(var self, prefix: String, sub: Router) {
+		match self.TryMount(prefix, sub) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
 		}
 	}
 
@@ -127,12 +152,65 @@ def Router {
 		let idx = self.trieStatic.Len()
 		self.trieStatic.Push([:])
 		self.trieParam.Push(-1)
+		self.trieParamNames.Push([:])
 		self.trieTerminal.Push([:])
 		self.trieWild.Push([:])
+		self.trieWildNames.Push([:])
 		idx
 	}
 
+	fun CheckRouteConflict(self, route: Route) -> Unit ! RouteError {
+		var node: I64 = 0
+		let segs = route.segs
+		var i: I64 = 0
+		for i < segs.Len() {
+			let ps = segs[i]
+			if ps.kind == SEG_WILDCARD {
+				if let .Some(existing) = self.trieWildNames[node].Get(route.method) {
+					if existing != ps.text {
+						return .Err(RouteError.Conflict(route.pattern, "conflicting wildcard name *" + ps.text + " vs *" + existing))
+					}
+				}
+				return .Ok(.())
+			}
+			if ps.kind == SEG_PARAM {
+				if let .Some(existing) = self.trieParamNames[node].Get(route.method) {
+					if existing != ps.text {
+						return .Err(RouteError.Conflict(route.pattern, "conflicting param name :" + ps.text + " vs :" + existing))
+					}
+				}
+				let child = self.trieParam[node]
+				if child < 0 {
+					return .Ok(.())
+				}
+				node = child
+			} else {
+				match self.trieStatic[node].Get(ps.text) {
+					.Some(child) => {
+						node = child
+					}
+					.None => return .Ok(.())
+				}
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
 	fun InsertRouteIndex(self, routeIdx: I64, route: Route) {
+		if route.isStatic {
+			let stTable = match self.staticRoutes.Get(route.staticPath) {
+				.Some(existing) => existing
+				.None => {
+					let created: Map[String, I64] = [:]
+					self.staticRoutes.Set(route.staticPath, created)
+					created
+				}
+			}
+			if !stTable.Has(route.method) {
+				stTable.Set(route.method, routeIdx)
+			}
+		}
 		var node: I64 = 0
 		let segs = route.segs
 		var i = 0
@@ -143,9 +221,11 @@ def Router {
 				if !table.Has(route.method) {
 					table.Set(route.method, routeIdx)
 				}
+				self.trieWildNames[node].Set(route.method, ps.text)
 				return
 			}
 			if ps.kind == SEG_PARAM {
+				self.trieParamNames[node].Set(route.method, ps.text)
 				var child = self.trieParam[node]
 				if child < 0 {
 					child = self.AddTrieNode()
@@ -170,12 +250,12 @@ def Router {
 		}
 	}
 
-	fun UpsertRoute(var self, route: Route) {
+	fun TryUpsertRoute(var self, route: Route) -> Unit ! RouteError {
 		// Route table mutations share the cache lock with `Dispatch`: clearing `pathCache` and
-		// updating the route/trie tables must be atomic with respect to concurrent matching.
+		// updating the route/trie/static tables must be atomic with respect to concurrent matching.
 		let s = self
+		let conflictErr: ^?RouteError = box .None
 		s.cacheMu.With { _ =>
-			ClearPathCache(s.pathCache)
 			var existing: I64 = -1
 			var i = 0
 			for i < s.routes.Len() {
@@ -187,23 +267,90 @@ def Router {
 				i += 1
 			}
 			if existing >= 0 {
-				// Same method+pattern has the same shape, so trie indexes still point at `existing`.
+				ClearPathCache(s.pathCache)
+				// Same method+pattern has the same shape, so trie & static indexes still point at `existing`.
 				s.routes.Set(existing, route)
 			} else {
-				let idx = s.routes.Len()
-				s.routes.Push(route)
-				s.InsertRouteIndex(idx, route)
+				match s.CheckRouteConflict(route) {
+					.Ok(_) => {
+						ClearPathCache(s.pathCache)
+						let idx = s.routes.Len()
+						s.routes.Push(route)
+						s.InsertRouteIndex(idx, route)
+					}
+					.Err(e) => {
+						*conflictErr = .Some(e)
+					}
+				}
 			}
+		}
+		match *conflictErr {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
 		}
 	}
 
-	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
-
-	pub fun Handle(var self, method: String, pattern: String, handler: (Context) -> http.Response) {
+	/// Registers `handler` for `method` and `pattern`, returning `.Err(RouteError)` on invalid pattern or parameter conflict.
+	pub fun TryHandle(
+		var self,
+		method: String,
+		pattern: String,
+		handler: (Context) -> http.Response,
+	) -> Unit ! RouteError {
 		let normMethod = NormalizeMethod(method)
 		let fullPattern = JoinPattern(self.prefix, pattern)
+		try ValidatePattern(fullPattern)
 		let mws = CopyMiddlewares(self.groupMiddlewares)
-		self.UpsertRoute(MakeRoute(normMethod, fullPattern, mws, handler))
+		self.TryUpsertRoute(MakeRoute(normMethod, fullPattern, mws, handler))
+	}
+
+	/// Registers a `GET` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryGet(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("GET", pattern, handler)
+	}
+
+	/// Registers a `POST` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryPost(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("POST", pattern, handler)
+	}
+
+	/// Registers a `PUT` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryPut(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("PUT", pattern, handler)
+	}
+
+	/// Registers a `DELETE` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryDelete(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("DELETE", pattern, handler)
+	}
+
+	/// Registers a `PATCH` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryPatch(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("PATCH", pattern, handler)
+	}
+
+	/// Registers an explicit `HEAD` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryHead(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("HEAD", pattern, handler)
+	}
+
+	/// Registers an `OPTIONS` route handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryOptions(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("OPTIONS", pattern, handler)
+	}
+
+	/// Registers a catch-all method handler, returning an error on invalid pattern or parameter conflict.
+	pub fun TryAny(var self, pattern: String, handler: (Context) -> http.Response) -> Unit ! RouteError {
+		self.TryHandle("*", pattern, handler)
+	}
+
+	/// Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
+	/// Panics if `pattern` is invalid or conflicts with an existing parameter/wildcard name for `method`.
+	pub fun Handle(var self, method: String, pattern: String, handler: (Context) -> http.Response) {
+		match self.TryHandle(method, pattern, handler) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
 	}
 
 	/// Registers a `GET` route handler.
@@ -367,11 +514,44 @@ def Router {
 		}
 	}
 
+	fun ResolveRouteChain(self, bestIdx: I64) -> Handler {
+		let mwsLen = self.middlewares.Len()
+		let route = self.routes[bestIdx]
+		if route.cachedMwLen != mwsLen {
+			let composed = ComposeChain(self.middlewares, route.chain)
+			var updated = route
+			updated.cachedMwLen = mwsLen
+			updated.cachedChain = composed
+			self.routes.Set(bestIdx, updated)
+			composed
+		} else {
+			route.cachedChain
+		}
+	}
+
 	/// Computes the routing decision for `req` while the router cache lock is held.
 
 	fun ComputeDispatchPlan(self, req: http.Request, reqMethod: String) -> DispatchPlan {
 		let split = SplitPathAndQuery(req.path)
 		let cacheKey = split.0
+
+		// O(1) exact static fast-path: skips segment splitting, trie traversal, and pathCache churn.
+		if self.staticRoutes.Len() > 0 && IsCanonicalStaticPath(cacheKey) {
+			if let .Some(methodTable) = self.staticRoutes.Get(cacheKey) {
+				let staticIdx = self.LookupMethodAt(methodTable, reqMethod)
+				if staticIdx >= 0 {
+					return DispatchPlan{
+						normPath: cacheKey
+						rawQuery: split.1
+						paramPairs: .None
+						methodNotAllowed: false
+						allowMethods: ""
+						chain: self.ResolveRouteChain(staticIdx)
+					}
+				}
+			}
+		}
+
 		var entry = match self.pathCache.Get(cacheKey) {
 			.Some(cachedPath) => cachedPath
 			.None => {
@@ -447,17 +627,7 @@ def Router {
 		// Cache the router-level middleware chain per route / not-found entry; invalidated when
 		// the middleware count changes or the route entry is replaced (UpsertRoute / Mount / Group).
 		let chain = if bestIdx >= 0 {
-			let route = self.routes[bestIdx]
-			if route.cachedMwLen != mwsLen {
-				let composed = ComposeChain(self.middlewares, route.chain)
-				var updated = route
-				updated.cachedMwLen = mwsLen
-				updated.cachedChain = composed
-				self.routes.Set(bestIdx, updated)
-				composed
-			} else {
-				route.cachedChain
-			}
+			self.ResolveRouteChain(bestIdx)
 		} else if methodNotAllowed {
 			let cache = self.notAllowedCache
 			if cache.Len() > 0 && cache[0].cachedMwLen == mwsLen {
@@ -563,6 +733,12 @@ def Router {
 	pub fun Serve(self, host: String, port: I64) -> Unit ! http.HttpError {
 		ServeRouter(self, host, port)
 	}
+
+	/// Starts a concurrent HTTP/1.1 server on `host:port` and shuts down cleanly on OS `SIGINT`/`SIGTERM`
+	/// (via `std.os.ShutdownSignal()`, with automatic WASI-safe fallback when signals are unavailable).
+	pub fun ServeGraceful(self, host: String, port: I64) -> Unit ! http.HttpError {
+		ServeGracefulRouter(self, host, port)
+	}
 }
 
 /// Bound `std.http` v2 server that dispatches every incoming request through its owning `Router`.
@@ -587,6 +763,18 @@ def Server {
 	pub fun Serve(self) -> Unit ! http.HttpError {
 		let r = self.router
 		self.inner.Serve((req: http.Request) => r.Dispatch(req))
+	}
+
+	/// Serves connections until OS `SIGINT`/`SIGTERM` arrives (via `std.os.ShutdownSignal()`),
+	/// then closes the listener cleanly. Falls back to `Serve()` on targets without OS signals.
+	pub fun ServeGraceful(self) -> Unit ! http.HttpError {
+		ServeGracefulServer(self)
+	}
+
+	/// Serves connections until `stop` receives a message or is closed, then closes the listener cleanly.
+	@When(BuildTarget.HAS_THREADS)
+	pub fun ServeUntil(self, stop: Channel[Bool]) -> Unit ! http.HttpError {
+		ServeServerUntil(self, stop)
 	}
 
 	/// Closes the underlying listener (idempotent).

@@ -1,4 +1,59 @@
-// URL path normalization, pattern parsing, segment matching, and specificity comparison.
+// URL path normalization, pattern parsing, conflict error types, segment matching, and specificity comparison.
+
+/// Kind of route registration error returned by fallible `TryHandle`/`TryGet`/etc. methods.
+pub enum RouteErrorKind {
+	InvalidPattern
+	Conflict
+}
+
+def RouteErrorKind: Eq {
+	pub fun Eq(self, other: RouteErrorKind) -> Bool {
+		match self {
+			.InvalidPattern => match other {
+				.InvalidPattern => true
+				.Conflict => false
+			}
+			.Conflict => match other {
+				.InvalidPattern => false
+				.Conflict => true
+			}
+		}
+	}
+}
+
+def RouteErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPattern => "invalid_pattern"
+			.Conflict => "conflict"
+		}
+	}
+}
+
+/// Error reported when registering an invalid or conflicting route pattern.
+pub struct RouteError {
+	pub kind: RouteErrorKind
+	pub pattern: String
+	pub message: String
+}
+
+def RouteError {
+	/// Constructs an `.InvalidPattern` route error.
+	pub fun InvalidPattern(pattern: String, message: String) -> RouteError {
+		RouteError{ kind: .InvalidPattern; pattern: pattern; message: message }
+	}
+
+	/// Constructs a `.Conflict` route error (for example, ambiguous `:param` names at the same depth).
+	pub fun Conflict(pattern: String, message: String) -> RouteError {
+		RouteError{ kind: .Conflict; pattern: pattern; message: message }
+	}
+}
+
+def RouteError: ToString {
+	pub fun ToString(self) -> String {
+		"router(" + self.kind.ToString() + ", " + self.pattern + "): " + self.message
+	}
+}
 
 const SEG_WILDCARD: I64 = 1
 const SEG_PARAM: I64 = 2
@@ -285,6 +340,92 @@ fun JoinPattern(prefix: String, pattern: String) -> String {
 		return np
 	}
 	np + ns
+}
+
+fun ValidatePattern(normPattern: String) -> Unit ! RouteError {
+	let rawSegs = SplitSegments(normPattern)
+	let n = rawSegs.Len()
+	var i: I64 = 0
+	for i < n {
+		let s = rawSegs[i]
+		if s.StartsWith("*") {
+			if i != n - 1 {
+				return .Err(RouteError.InvalidPattern(normPattern, "wildcard segment '" + s + "' must be the final segment"))
+			}
+		} else if s.StartsWith(":") {
+			if s.Len() <= 1 {
+				return .Err(RouteError.InvalidPattern(normPattern, "parameter segment ':' must have a non-empty name"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun IsCanonicalStaticPath(rawPath: String) -> Bool {
+	let n = rawPath.Len()
+	if n == 0 || rawPath.ByteAt(0) != b'/' {
+		return false
+	}
+	if n == 1 {
+		return true
+	}
+	if rawPath.ByteAt(n - 1) == b'/' {
+		return false
+	}
+	var segStart: I64 = 1
+	fixed (rawPath) {
+		unsafe {
+			let sp = rawPath.AsPtr()
+			var i: I64 = 1
+			for i < n {
+				let b = *(sp + i)
+				if b < 0x20u8 || b == 0x7Fu8 || b == b'%' || b == b'\\' {
+					return false
+				}
+				if b == b'/' {
+					let segLen = i - segStart
+					if segLen == 0 {
+						return false
+					}
+					if segLen == 1 && *(sp + segStart) == b'.' {
+						return false
+					}
+					if segLen == 2 && *(sp + segStart) == b'.' && *(sp + segStart + 1) == b'.' {
+						return false
+					}
+					segStart = i + 1
+				}
+				i += 1
+			}
+			let lastLen = n - segStart
+			if lastLen == 0 {
+				return false
+			}
+			if lastLen == 1 && *(sp + segStart) == b'.' {
+				return false
+			}
+			if lastLen == 2 && *(sp + segStart) == b'.' && *(sp + segStart + 1) == b'.' {
+				return false
+			}
+		}
+	}
+	true
+}
+
+fun BuildCanonicalStaticPath(segs: List[PatSeg]) -> String {
+	if segs.Len() == 0 {
+		return "/"
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < segs.Len() {
+		sb.AppendByte(b'/')
+		sb.Append(segs[i].text)
+		i += 1
+	}
+	sb.Build()
 }
 
 fun ParsePattern(normPattern: String) -> List[PatSeg] {

@@ -1,7 +1,28 @@
-// `std.http` server binding helpers for `Router`.
+// `std.http` server binding and graceful shutdown helpers for `Router`.
 
 import std.http
 import std.net
+import std.os
+
+fun ResolveBindAddr(host: String, port: I64) -> net.SocketAddr ! http.HttpError {
+	if port < 0 || port > 65535 {
+		return .Err(http.HttpError.New(.InvalidUrl, "router: port out of range"))
+	}
+	let sockPort = port as U16
+	match net.SocketAddr.FromHostPort(host, sockPort) {
+		.Some(a) => .Ok(a)
+		.None => {
+			let resolved = match net.Resolve(host) {
+				.Ok(ips) => ips
+				.Err(e) => return .Err(http.HttpError.FromIo(e))
+			}
+			if resolved.Len() == 0 {
+				return .Err(http.HttpError.New(.InvalidUrl, "router: host did not resolve: " + host))
+			}
+			.Ok(net.SocketAddr.New(resolved[0], sockPort))
+		}
+	}
+}
 
 fun BindRouterServer(router: Router, addr: net.SocketAddr, opts: http.ServerConfig) -> Server ! http.HttpError {
 	let bound = try http.Server.Bind(addr, opts)
@@ -17,26 +38,94 @@ fun ServeOneRouter(router: Router, addr: net.SocketAddr, opts: http.ServerConfig
 }
 
 fun ServeRouter(router: Router, host: String, port: I64) -> Unit ! http.HttpError {
-	if port < 0 || port > 65535 {
-		return .Err(http.HttpError.New(.InvalidUrl, "router: port out of range"))
-	}
-	let sockPort = port as U16
-	let addr = match net.SocketAddr.FromHostPort(host, sockPort) {
-		.Some(a) => a
-		.None => {
-			let resolved = match net.Resolve(host) {
-				.Ok(ips) => ips
-				.Err(e) => return .Err(http.HttpError.FromIo(e))
-			}
-			if resolved.Len() == 0 {
-				return .Err(http.HttpError.New(.InvalidUrl, "router: host did not resolve: " + host))
-			}
-			net.SocketAddr.New(resolved[0], sockPort)
-		}
-	}
+	let addr = try ResolveBindAddr(host, port)
 	var srv = try BindRouterServer(router, addr, http.ServerConfig{})
 	defer {
 		srv.Close()
 	}
 	srv.Serve()
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun ServeServerUntil(srv: Server, stop: Channel[Bool]) -> Unit ! http.HttpError {
+	let serveDone = Channel[Unit ! http.HttpError].New(1)
+	let serveTask = spawn {
+		let res = srv.Serve()
+		_ = serveDone.TrySend(res)
+		true
+	}
+	var stoppedBySignal = false
+	var serveRes: Unit ! http.HttpError = .Ok(.())
+	select {
+		<-stop {
+			stoppedBySignal = true
+		}
+		let res = <-serveDone {
+			if let .Some(r) = res {
+				serveRes = r
+			}
+		}
+	}
+	var closable = srv
+	closable.Close()
+	_ = serveTask.Join()
+	if stoppedBySignal {
+		return .Ok(.())
+	}
+	serveRes
+}
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+fun ServeGracefulServer(srv: Server) -> Unit ! http.HttpError {
+	var sigSub = match os.ShutdownSignal() {
+		.Ok(sub) => sub
+		.Err(_) => {
+			// Target runtime declined signal installation: fall back cleanly to normal Serve().
+			return srv.Serve()
+		}
+	}
+	defer {
+		sigSub.Close()
+	}
+	let sigCh = sigSub.ch
+	let serveDone = Channel[Unit ! http.HttpError].New(1)
+	let serveTask = spawn {
+		let res = srv.Serve()
+		_ = serveDone.TrySend(res)
+		true
+	}
+	var stoppedBySignal = false
+	var serveRes: Unit ! http.HttpError = .Ok(.())
+	select {
+		<-sigCh {
+			stoppedBySignal = true
+		}
+		let res = <-serveDone {
+			if let .Some(r) = res {
+				serveRes = r
+			}
+		}
+	}
+	var closable = srv
+	closable.Close()
+	_ = serveTask.Join()
+	if stoppedBySignal {
+		return .Ok(.())
+	}
+	serveRes
+}
+
+@When(!BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+fun ServeGracefulServer(srv: Server) -> Unit ! http.HttpError {
+	// WASI / single-threaded fallback: OS signals are unavailable, so serve directly.
+	srv.Serve()
+}
+
+fun ServeGracefulRouter(router: Router, host: String, port: I64) -> Unit ! http.HttpError {
+	let addr = try ResolveBindAddr(host, port)
+	var srv = try BindRouterServer(router, addr, http.ServerConfig{})
+	defer {
+		srv.Close()
+	}
+	ServeGracefulServer(srv)
 }

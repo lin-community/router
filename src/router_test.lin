@@ -1101,3 +1101,199 @@ fun TestLargeRouteTableStaticParamWildcardDispatch(t: ^testing.Test) {
 	t.Equal(head.body, "")
 	t.Equal(head.headers.GetOr("Content-Length", ""), "9")
 }
+
+@Test
+fun TestStaticFastPathConflictDetectionAndHeadFallback(t: ^testing.Test) {
+	var r = Router.New()
+	t.AssertOk(r.TryGet("/health", (_ctx: Context) => http.Response.Ok("healthy")))
+	t.AssertOk(r.TryGet("/users/:id", (ctx: Context) => http.Response.Ok("user:" + ctx.Param("id"))))
+	t.AssertOk(r.TryGet("/users/:id/posts", (ctx: Context) => http.Response.Ok("posts:" + ctx.Param("id"))))
+	t.AssertOk(r.TryGet("/files/*filepath", (ctx: Context) => http.Response.Ok("file:" + ctx.Param("filepath"))))
+
+	// O(1) static fast-path hits without populating pathCache.
+	let h1 = r.Dispatch(MakeReq("GET", "/health"))
+	t.Equal(h1.status, 200)
+	t.Equal(h1.body, "healthy")
+	t.Equal(r.pathCache.Len(), 0, "static fast-path should not churn pathCache")
+
+	// Auto HEAD fallback works on the O(1) static fast-path too.
+	let hHead = r.Dispatch(MakeReq("HEAD", "/health"))
+	t.Equal(hHead.status, 200)
+	t.Equal(hHead.body, "")
+	t.Equal(hHead.headers.GetOr("Content-Length", ""), "7")
+
+	// Registration-time conflict detection rejects ambiguous :param names at the same depth.
+	match r.TryGet("/users/:uid", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected conflicting param name :uid vs :id to fail")
+		.Err(e) => {
+			t.Equal(e.kind, RouteErrorKind.Conflict)
+			t.Assert(e.message.Contains(":uid"))
+		}
+	}
+	match r.TryGet("/users/:userId/comments", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected nested conflicting param name :userId vs :id to fail")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+	match r.TryGet("/files/*other", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected conflicting wildcard *other vs *filepath to fail")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+
+	// Invalid patterns (empty param name, non-final wildcard) rejected with InvalidPattern.
+	match r.TryGet("/bad/:/end", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected empty param name to fail")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.InvalidPattern)
+	}
+	match r.TryGet("/bad/*wild/tail", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected non-final wildcard to fail")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.InvalidPattern)
+	}
+
+	// Panicking on Handle/Get conflict releases cacheMu cleanly so router stays usable.
+	let panicked = match recover {
+		r.Get("/users/:another", (_ctx: Context) => http.Response.Ok("boom"))
+	} {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(panicked, "expected r.Get with conflicting param name to panic")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/42")).body, "user:42")
+	t.Equal(r.Dispatch(MakeReq("GET", "/users/42/posts")).body, "posts:42")
+
+	// TryMount also rejects conflicting sub-router patterns.
+	var conflictSub = Router.New()
+	conflictSub.Get("/:otherId/extra", (_ctx: Context) => http.Response.Ok("extra"))
+	match r.TryMount("/users", conflictSub) {
+		.Ok(_) => t.Fail("expected TryMount with conflicting param name to fail")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+}
+
+@Test
+fun TestTypedContextParamAndQueryHelpers(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/items/:id", (ctx: Context) => {
+		let id = ctx.ParamInt64("id")
+		let idOr = ctx.ParamInt64Or("id", -1)
+		let limit = ctx.QueryInt64("limit")
+		let limitOr = ctx.QueryInt64Or("limit", 20)
+		let verbose = ctx.QueryBool("verbose")
+		let verboseOr = ctx.QueryBoolOr("verbose", false)
+		let sb = StringBuilder.New()
+		sb.Append("id=")
+		match id {
+			.Some(v) => sb.AppendI64(v)
+			.None => sb.Append("none")
+		}
+		sb.Append("|idOr=")
+		sb.AppendI64(idOr)
+		sb.Append("|limit=")
+		match limit {
+			.Some(v) => sb.AppendI64(v)
+			.None => sb.Append("none")
+		}
+		sb.Append("|limitOr=")
+		sb.AppendI64(limitOr)
+		sb.Append("|verbose=")
+		match verbose {
+			.Some(b) => sb.Append(if b { "true" } else { "false" })
+			.None => sb.Append("none")
+		}
+		sb.Append("|verboseOr=")
+		sb.Append(if verboseOr { "true" } else { "false" })
+		http.Response.Ok(sb.Build())
+	})
+
+	let okResp = r.Dispatch(MakeReq("GET", "/items/42?limit=-50&verbose=YES"))
+	t.Equal(okResp.body, "id=42|idOr=42|limit=-50|limitOr=-50|verbose=true|verboseOr=true")
+
+	let badResp = r.Dispatch(MakeReq("GET", "/items/abc?limit=999999999999999999999&verbose=maybe"))
+	t.Equal(badResp.body, "id=none|idOr=-1|limit=none|limitOr=20|verbose=none|verboseOr=false")
+
+	// Boundary values: I64.MAX, I64.MIN, and all boolean spellings.
+	let minMaxCtx = Context.New(MakeReq(
+		"GET",
+		"/x?max=9223372036854775807&min=-9223372036854775808&over=9223372036854775808&under=-9223372036854775809&t1=1&t2=True&t3=on&f1=0&f2=False&f3=off&f4=no",
+	))
+	t.Equal(minMaxCtx.QueryInt64("max") ?? 0, 9223372036854775807)
+	t.Equal(minMaxCtx.QueryInt64("min") ?? 0, -9223372036854775807 - 1)
+	t.Assert(minMaxCtx.QueryInt64("over") == .None)
+	t.Assert(minMaxCtx.QueryInt64("under") == .None)
+	t.Equal(minMaxCtx.QueryBool("t1") ?? false, true)
+	t.Equal(minMaxCtx.QueryBool("t2") ?? false, true)
+	t.Equal(minMaxCtx.QueryBool("t3") ?? false, true)
+	t.Equal(minMaxCtx.QueryBool("f1") ?? true, false)
+	t.Equal(minMaxCtx.QueryBool("f2") ?? true, false)
+	t.Equal(minMaxCtx.QueryBool("f3") ?? true, false)
+	t.Equal(minMaxCtx.QueryBool("f4") ?? true, false)
+	t.Assert(minMaxCtx.QueryBool("missing") == .None)
+	t.Equal(minMaxCtx.ParamInt64Or("missing", 99), 99)
+}
+
+@Test
+fun TestNestedMountAndUseOnionOrder(t: ^testing.Test) {
+	let trace: List[String] = []
+	var root = Router.New()
+	root.Use((ctx: Context, next: Handler) => {
+		trace.Push("root:in")
+		let resp = next(ctx)
+		trace.Push("root:out")
+		resp
+	})
+	var v1 = root.WithPrefix("/v1")
+	v1.Use((ctx: Context, next: Handler) => {
+		trace.Push("v1:in")
+		let resp = next(ctx)
+		trace.Push("v1:out")
+		resp
+	})
+	var sub = Router.New()
+	sub.Use((ctx: Context, next: Handler) => {
+		trace.Push("sub:in")
+		let resp = next(ctx)
+		trace.Push("sub:out")
+		resp
+	})
+	sub.Get("/leaf/:n", (ctx: Context) => {
+		trace.Push("handler:" + ctx.Param("n"))
+		http.Response.Ok("ok")
+	})
+	v1.Mount("/nested", sub)
+
+	let resp = root.Dispatch(MakeReq("GET", "/v1/nested/leaf/7"))
+	t.Equal(resp.status, 200)
+	t.Equal(trace.Len(), 7)
+	t.Equal(trace[0], "root:in")
+	t.Equal(trace[1], "v1:in")
+	t.Equal(trace[2], "sub:in")
+	t.Equal(trace[3], "handler:7")
+	t.Equal(trace[4], "sub:out")
+	t.Equal(trace[5], "v1:out")
+	t.Equal(trace[6], "root:out")
+}
+
+@Test
+fun TestServerServeUntilGracefulShutdownLoopback(t: ^testing.Test) {
+	var r = Router.New()
+	r.Get("/ping", (_ctx: Context) => http.Response.Ok("pong-graceful"))
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	let srv = t.AssertOk(r.Bind(addr, http.ServerConfig{}))
+	let bound = srv.LocalAddr()
+	let stopCh = Channel[Bool].New(1)
+	let task = spawn { srv.ServeUntil(stopCh) }
+
+	var conn = t.AssertOk(net.TcpStream.Connect(bound))
+	_ = t.AssertOk(io.WriteAll[net.TcpStream](var conn, b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+	let rawResp = String.FromBytes(t.AssertOk(io.ReadAll[net.TcpStream](var conn)).AsSlice())
+	conn.Close()
+	t.Assert(rawResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(rawResp.EndsWith("\r\n\r\npong-graceful"))
+
+	let startNs = time.NowNanos()
+	_ = stopCh.TrySend(true)
+	let res = task.Join()
+	let elapsedNs = time.ElapsedNanos(startNs)
+	_ = t.AssertOk(res)
+	t.Assert(elapsedNs < 500 * 1000 * 1000, "ServeUntil shutdown exceeded 500ms")
+}

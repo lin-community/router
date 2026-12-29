@@ -3,6 +3,7 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
 import smart_http
+import std.fs
 import std.http
 import std.net
 import std.testing
@@ -198,6 +199,72 @@ fun TestSmartHttpRouterAdapterZeroLeakAndSmugglingDefense(t: ^testing.Test) {
 
 	srv.Shutdown()
 	t.Assert(srv.PoolStats().totalZeroizedBytes > 0)
+}
+
+@Test
+fun TestSmartHttpRouterAdapterSendFileLoopback(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let filePath = tmpDir + "/hello.txt"
+	let payload = "Zero-copy SendFile payload via router + smart-http!"
+	_ = t.AssertOk(fs.WriteText(filePath, payload))
+
+	var r = Router.New()
+	r.Use(StaticHeaders(["X-SendFile-Mw": "yes"]))
+	r.Get("/download", (_ctx: Context) => {
+		let resp = SendFileResponse(filePath, "text/plain; charset=utf-8")
+		resp.headers.Set("Cache-Control", "public, max-age=60")
+		resp
+	})
+	r.Get("/slice", (_ctx: Context) => SendFileRangeResponse(206, filePath, 10, 8, "text/plain"))
+	r.Get("/missing-file", (_ctx: Context) => SendFileResponse(tmpDir + "/does-not-exist.txt", "text/plain"))
+
+	var srv = t.AssertOk(r.SmartHttpAdapter().ListenAndStart("127.0.0.1", 0u16))
+	let port = srv.BoundPort()
+
+	var cli = RouterConnectLoopback(t, port)
+	// 1. Full zero-copy SendFile with middleware + custom headers and NO internal header leakage.
+	_ = t.AssertOk(RouterWriteAllTcp(var cli, b"GET /download HTTP/1.1\r\nHost: router.local\r\n\r\n"))
+	let fullResp = t.AssertOk(RouterReadUntilContains(var cli, payload, 4096))
+	t.Assert(fullResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(fullResp.Contains("X-SendFile-Mw: yes"))
+	t.Assert(fullResp.Contains("Cache-Control: public, max-age=60"))
+	t.Assert(fullResp.Contains("Content-Type: text/plain; charset=utf-8"))
+	t.Assert(!fullResp.Contains("X-Router-Internal-SendFile"))
+
+	// 2. Partial byte-range SendFile ("SendFile" = bytes [10..18)).
+	_ = t.AssertOk(RouterWriteAllTcp(var cli, b"GET /slice HTTP/1.1\r\nHost: router.local\r\n\r\n"))
+	let rangeResp = t.AssertOk(RouterReadUntilContains(var cli, "SendFile", 4096))
+	t.Assert(rangeResp.Contains("HTTP/1.1 206"))
+	t.Assert(rangeResp.Contains("Content-Length: 8"))
+
+	// 3. HEAD on SendFile route returns Content-Length and empty body.
+	_ = t.AssertOk(RouterWriteAllTcp(var cli, b"HEAD /download HTTP/1.1\r\nHost: router.local\r\n\r\n"))
+	let headResp = t.AssertOk(RouterReadUntilContains(var cli, "\r\n\r\n", 4096))
+	t.Assert(headResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(headResp.Contains("Content-Length: " + payload.Len().ToString()))
+	t.Assert(!headResp.Contains(payload))
+
+	// 4. Missing file target degrades cleanly to 404.
+	_ = t.AssertOk(RouterWriteAllTcp(var cli, b"GET /missing-file HTTP/1.1\r\nHost: router.local\r\n\r\n"))
+	let missResp = t.AssertOk(RouterReadUntilContains(var cli, "404 Not Found", 4096))
+	t.Assert(missResp.Contains("HTTP/1.1 404 Not Found"))
+	cli.Close()
+
+	// 5. Direct SmartHttpServeStaticFile helper blocks traversal and serves valid file.
+	let ctxBox = box smart_http.RequestCtx.New(9)
+	match SmartHttpServeStaticFile(tmpDir, "../etc/passwd", "text/plain", var *ctxBox) {
+		.Ok(_) => t.Fail("expected traversal path to be rejected")
+		.Err(e) => t.Equal(e.statusCode, 403)
+	}
+	match SmartHttpServeStaticFile(tmpDir, "hello.txt", "text/plain", var *ctxBox) {
+		.Ok(_) => {
+			let spec = t.AssertSome((*ctxBox).PendingSendFile())
+			t.Equal(spec.count, payload.Len())
+		}
+		.Err(e) => t.Fail("SmartHttpServeStaticFile valid file failed: " + e.ToString())
+	}
+
+	srv.Shutdown()
 }
 
 @Bench

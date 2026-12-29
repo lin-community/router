@@ -1,11 +1,189 @@
 //! Opt-in `smart-http ^0.1.0` adapter bridging `router.Router` onto `smart_http.HttpHandler`
 //! and `smart_http.SmartHttpServer` (unlimited keep-alive by default, RFC 9112 smuggling defense,
-//! and pooled `RequestCtx` zeroization).
+//! zero-copy `SendFile`, graceful OS signal shutdown, and pooled `RequestCtx` zeroization).
 
 @file:When(BuildTarget.HAS_NET)
 
 import smart_http
+import std.fs
 import std.http
+import std.os
+
+const ROUTER_SENDFILE_PATH_HDR: String = "X-Router-Internal-SendFile-Path"
+const ROUTER_SENDFILE_OFFSET_HDR: String = "X-Router-Internal-SendFile-Offset"
+const ROUTER_SENDFILE_COUNT_HDR: String = "X-Router-Internal-SendFile-Count"
+const ROUTER_SENDFILE_CTYPE_HDR: String = "X-Router-Internal-SendFile-Type"
+
+fun IsInternalSendFileHeader(name: String) -> Bool {
+	AsciiEqualFold(name, ROUTER_SENDFILE_PATH_HDR) ||
+		AsciiEqualFold(name, ROUTER_SENDFILE_OFFSET_HDR) ||
+		AsciiEqualFold(name, ROUTER_SENDFILE_COUNT_HDR) ||
+		AsciiEqualFold(name, ROUTER_SENDFILE_CTYPE_HDR)
+}
+
+fun CheckRegularNonSymlinkFile(filePath: String) -> Unit ! smart_http.HttpError {
+	if filePath.Len() == 0 {
+		return .Err(smart_http.HttpError.BadRequest("sendfile path is empty"))
+	}
+	let meta = match fs.Lstat(filePath) {
+		.Ok(m) => m
+		.Err(e) => match e.kind {
+			.NotFound => return .Err(smart_http.HttpError.New(.NotFound, 404, "file not found: " + filePath))
+			_ => return .Err(smart_http.HttpError.New(.Io, 500, e.message))
+		}
+	}
+	if meta.isSymlink {
+		return .Err(smart_http.HttpError.New(.InvalidConfig, 403, "symbolic links are not served"))
+	}
+	if !meta.isFile {
+		return .Err(smart_http.HttpError.New(.NotFound, 404, "sendfile target is not a regular file"))
+	}
+	.Ok(.())
+}
+
+fun IsSafeRelativeStaticPath(rel: String) -> Bool {
+	let n = rel.Len()
+	if n == 0 {
+		return false
+	}
+	if rel.ByteAt(0) == b'/' || rel.ByteAt(0) == b'\\' {
+		return false
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || rel.ByteAt(i) == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				return false
+			}
+			if segLen == 1 && rel.ByteAt(segStart) == b'.' {
+				return false
+			}
+			if segLen == 2 && rel.ByteAt(segStart) == b'.' && rel.ByteAt(segStart + 1) == b'.' {
+				return false
+			}
+			segStart = i + 1
+		} else {
+			let b = rel.ByteAt(i)
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == b'\\' || b == b':' || b == b'%' {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+/// Schedules a zero-copy `smart_http.RequestCtx.SendFile` for a verified regular non-symlink file.
+pub fun SmartHttpSendFile(
+	var ctx: smart_http.RequestCtx,
+	filePath: String,
+	contentType: String,
+) -> Unit ! smart_http.HttpError {
+	try CheckRegularNonSymlinkFile(filePath)
+	ctx.SendFile(filePath, contentType)
+}
+
+/// Schedules a zero-copy `smart_http.RequestCtx.SendFileRange` for a verified regular non-symlink file.
+pub fun SmartHttpSendFileRange(
+	var ctx: smart_http.RequestCtx,
+	status: I64,
+	filePath: String,
+	offset: I64,
+	count: I64,
+	contentType: String,
+) -> Unit ! smart_http.HttpError {
+	try CheckRegularNonSymlinkFile(filePath)
+	ctx.SendFileRange(status, filePath, offset, count, contentType)
+}
+
+/// Resolves `relPath` safely under `rootDir` (rejecting traversal and every symlink component)
+/// and schedules a zero-copy `smart_http.RequestCtx.SendFile` response.
+pub fun SmartHttpServeStaticFile(
+	rootDir: String,
+	relPath: String,
+	contentType: String,
+	var ctx: smart_http.RequestCtx,
+) -> Unit ! smart_http.HttpError {
+	if rootDir.Len() == 0 {
+		return .Err(smart_http.HttpError.BadRequest("static root directory is empty"))
+	}
+	let rootMeta = match fs.Lstat(rootDir) {
+		.Ok(m) => m
+		.Err(e) => return .Err(smart_http.HttpError.New(.NotFound, 404, e.message))
+	}
+	if rootMeta.isSymlink || !rootMeta.isDir {
+		return .Err(smart_http.HttpError.New(.InvalidConfig, 403, "invalid static root directory"))
+	}
+	if !IsSafeRelativeStaticPath(relPath) {
+		return .Err(smart_http.HttpError.New(.InvalidConfig, 403, "unsafe static path"))
+	}
+	var root = rootDir
+	for root.Len() > 1 && (root.ByteAt(root.Len() - 1) == b'/' || root.ByteAt(root.Len() - 1) == b'\\') {
+		root = root[0..root.Len() - 1]
+	}
+	var cur = root
+	var segStart: I64 = 0
+	let n = relPath.Len()
+	var i: I64 = 0
+	for i <= n {
+		if i == n || relPath.ByteAt(i) == b'/' {
+			let seg = relPath[segStart..i]
+			cur = if cur == "/" {
+				"/" + seg
+			} else {
+				cur + "/" + seg
+			}
+			let meta = match fs.Lstat(cur) {
+				.Ok(m) => m
+				.Err(e) => match e.kind {
+					.NotFound | .NotADirectory => return .Err(smart_http.HttpError.New(.NotFound, 404, e.message))
+					_ => return .Err(smart_http.HttpError.New(.Io, 500, e.message))
+				}
+			}
+			if meta.isSymlink {
+				return .Err(smart_http.HttpError.New(.InvalidConfig, 403, "symbolic links are not served"))
+			}
+			if i == n && !meta.isFile {
+				return .Err(smart_http.HttpError.New(.NotFound, 404, "not a regular file"))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	ctx.SendFile(cur, contentType)
+}
+
+/// Builds an `http.Response` directive instructing `SmartHttpRouterAdapter` to stream `filePath`
+/// via zero-copy `smart_http.RequestCtx.SendFile` (with all router middlewares preserved).
+pub fun SendFileResponse(filePath: String, contentType: String) -> http.Response {
+	SendFileRangeResponse(200, filePath, 0, -1, contentType)
+}
+
+/// Builds an `http.Response` directive instructing `SmartHttpRouterAdapter` to stream a byte range
+/// (`count < 0` = until EOF) of `filePath` via zero-copy `smart_http.RequestCtx.SendFileRange`.
+pub fun SendFileRangeResponse(
+	status: I64,
+	filePath: String,
+	offset: I64,
+	count: I64,
+	contentType: String,
+) -> http.Response {
+	let statusText = if status == 206 {
+		"Partial Content"
+	} else {
+		"OK"
+	}
+	let resp = http.Response.New(status, statusText, "")
+	resp.headers.Set(ROUTER_SENDFILE_PATH_HDR, filePath)
+	resp.headers.Set(ROUTER_SENDFILE_OFFSET_HDR, offset.ToString())
+	resp.headers.Set(ROUTER_SENDFILE_COUNT_HDR, count.ToString())
+	if contentType.Len() > 0 {
+		resp.headers.Set(ROUTER_SENDFILE_CTYPE_HDR, contentType)
+	}
+	resp
+}
 
 /// Converts a pooled `smart_http.RequestCtx` into a `std.http.Request` for `Router.Dispatch`.
 pub fun SmartCtxToStdRequest(ctx: smart_http.RequestCtx) -> http.Request {
@@ -47,10 +225,39 @@ pub fun SmartCtxToStdRequest(ctx: smart_http.RequestCtx) -> http.Request {
 }
 
 /// Writes a `std.http.Response` produced by `Router.Dispatch` onto `ctx`.
+///
+/// When `resp` carries an internal `SendFileResponse` directive, strips all internal directive
+/// headers, preserves regular response/middleware headers, verifies the file is a regular
+/// non-symlink file, and schedules zero-copy `ctx.SendFileRange`.
 pub fun WriteStdResponseToSmartCtx(resp: http.Response, var ctx: smart_http.RequestCtx) {
+	if let .Some(filePath) = LookupHeaderCI(resp.headers, ROUTER_SENDFILE_PATH_HDR) {
+		let offset = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_OFFSET_HDR) {
+			.Some(s) => ParseStrictInt64(s) ?? 0
+			.None => 0
+		}
+		let count = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_COUNT_HDR) {
+			.Some(s) => ParseStrictInt64(s) ?? -1
+			.None => -1
+		}
+		let ctype = LookupHeaderCI(resp.headers, ROUTER_SENDFILE_CTYPE_HDR) ?? ""
+		for k, v in resp.headers {
+			if !IsInternalSendFileHeader(k) && !AsciiEqualFold(k, "Content-Length") {
+				ctx.SetHeader(k, v)
+			}
+		}
+		match SmartHttpSendFileRange(var ctx, resp.status, filePath, offset, count, ctype) {
+			.Ok(_) => return
+			.Err(e) => {
+				ctx.Text(e.statusCode, e.message)
+				return
+			}
+		}
+	}
 	ctx.SetStatus(resp.status)
 	for k, v in resp.headers {
-		ctx.SetHeader(k, v)
+		if !IsInternalSendFileHeader(k) {
+			ctx.SetHeader(k, v)
+		}
 	}
 	if resp.body.Len() > 0 {
 		ctx.WriteString(resp.body)
@@ -60,10 +267,32 @@ pub fun WriteStdResponseToSmartCtx(resp: http.Response, var ctx: smart_http.Requ
 /// Opt-in adapter exposing `router.Router` as a `smart_http.HttpHandler` and `SmartHttpServer` host.
 ///
 /// Defaults to `smart_http.HttpServerConfig.Default()` (`maxKeepAliveRequests = 0`, strict
-/// RFC 9112 smuggling defense, and pooled `RequestCtx` zeroization between requests).
+/// RFC 9112 smuggling defense, zero-copy `SendFile`, and pooled `RequestCtx` zeroization).
 pub struct SmartHttpRouterAdapter {
 	router: Router
 	cfg: smart_http.HttpServerConfig
+}
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+fun WaitSmartShutdownSignal(var srv: smart_http.SmartHttpServer) -> Unit ! smart_http.HttpError {
+	var sigSub = match os.ShutdownSignal() {
+		.Ok(sub) => sub
+		.Err(_) => {
+			return .Ok(.())
+		}
+	}
+	defer {
+		sigSub.Close()
+	}
+	_ = sigSub.Wait()
+	srv.Shutdown()
+	.Ok(.())
+}
+
+@When(!BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+fun WaitSmartShutdownSignal(var srv: smart_http.SmartHttpServer) -> Unit ! smart_http.HttpError {
+	_ = srv
+	.Ok(.())
 }
 
 def SmartHttpRouterAdapter {
@@ -104,6 +333,13 @@ def SmartHttpRouterAdapter {
 		try srv.Listen(host, port)
 		try srv.Start()
 		.Ok(srv)
+	}
+
+	/// Binds and serves on `host:port` until OS `SIGINT`/`SIGTERM` arrives (via `std.os.ShutdownSignal()`),
+	/// then gracefully shuts down the `SmartHttpServer`.
+	pub fun ServeGraceful(self, host: String, port: U16) -> Unit ! smart_http.HttpError {
+		var srv = try self.ListenAndStart(host, port)
+		WaitSmartShutdownSignal(var srv)
 	}
 }
 
