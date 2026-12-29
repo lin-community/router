@@ -3,10 +3,10 @@
 import std.http
 
 /// Route handler function receiving a `Context` and returning an `http.Response`.
-pub type Handler = (Context) -> http.Response
+pub alias Handler = (Context) -> http.Response
 
 /// Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
-pub type Middleware = (Context, Handler) -> http.Response
+pub alias Middleware = (Context, Handler) -> http.Response
 
 fun CopyMiddlewares(src: List[Middleware]) -> List[Middleware] {
 	let out: List[Middleware] = List[Middleware].WithCapacity(src.Len())
