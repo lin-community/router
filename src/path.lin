@@ -614,3 +614,145 @@ fun ParseParamSlots(segs: List[PatSeg]) -> List[ParamSlot] {
 	}
 	slots
 }
+
+/// Strict percent-decoding of one path segment directly into `scratchBytes`, returning the
+/// decoded byte range `(start, end)` inside `scratchBytes` without intermediate `String` allocs.
+fun DecodeSegmentIntoScratch(seg: Slice[U8], scratchBytes: List[U8]) -> struct(I64, I64) ! String {
+	let n = seg.Len()
+	let outStart = scratchBytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = seg[i]
+		if b < 0x20u8 || b == 0x7Fu8 || b == b'/' || b == b'\\' {
+			return .Err("invalid character in path segment")
+		}
+		if b == b'%' {
+			if i + 2 >= n {
+				return .Err("incomplete percent-encoding in path")
+			}
+			let hi = HexVal(seg[i + 1])
+			let lo = HexVal(seg[i + 2])
+			if hi < 0 || lo < 0 {
+				return .Err("invalid percent-encoding in path")
+			}
+			let dec = ((hi << 4) | lo) as U8
+			if dec < 0x20u8 || dec == 0x7Fu8 || dec == b'/' || dec == b'\\' {
+				return .Err("forbidden percent-encoded character in path")
+			}
+			scratchBytes.Push(dec)
+			i += 3
+		} else {
+			scratchBytes.Push(b)
+			i += 1
+		}
+	}
+	let outEnd = scratchBytes.Len()
+	let decLen = outEnd - outStart
+	if decLen == 1 && scratchBytes[outStart] == b'.' {
+		return .Err("encoded dot segment in path")
+	}
+	if decLen == 2 && scratchBytes[outStart] == b'.' && scratchBytes[outStart + 1] == b'.' {
+		return .Err("encoded dot segment in path")
+	}
+	.Ok(.(outStart, outEnd))
+}
+
+/// Normalizes and percent-decodes `rawPath` into reusable pre-sized scratch buffers
+/// (`scratchBytes`, `segStarts`, `segEnds`) with zero per-segment `String` allocations.
+///
+/// Returns the normalized raw path string (reusing `rawPath` directly when already canonical).
+fun NormalizeAndDecodeIntoScratch(
+	rawPath: String,
+	scratchBytes: List[U8],
+	segStarts: List[I64],
+	segEnds: List[I64],
+) -> String ! String {
+	scratchBytes.Clear()
+	segStarts.Clear()
+	segEnds.Clear()
+	let raw = rawPath.Bytes()
+	let n = raw.Len()
+
+	// Fast path: canonical slash layout (`/...`, no trailing `/`, no `//`, no raw `.`/`..`)
+	// with percent-encoding in one or more segments — avoids rebuilding `normPath`.
+	var fastCanonical = n > 0 && raw[0] == b'/' && !(n > 1 && raw[n - 1] == b'/')
+	if fastCanonical && n == 1 {
+		return .Ok("/")
+	}
+	if fastCanonical {
+		var i: I64 = 1
+		for i < n {
+			var j = i
+			for j < n && raw[j] != b'/' {
+				j += 1
+			}
+			let slen = j - i
+			if slen == 0 || (slen == 1 && raw[i] == b'.') ||
+					(slen == 2 && raw[i] == b'.' && raw[i + 1] == b'.') ||
+					(j < n && (j + 1 >= n || raw[j + 1] == b'/')) {
+				fastCanonical = false
+				break
+			}
+			let .(ds, de) = try DecodeSegmentIntoScratch(raw[i..j], scratchBytes)
+			segStarts.Push(ds)
+			segEnds.Push(de)
+			if j >= n {
+				break
+			}
+			i = j + 1
+		}
+		if fastCanonical {
+			return .Ok(rawPath)
+		}
+		// Fall back to slow dot/slash normalization cleanly.
+		scratchBytes.Clear()
+		segStarts.Clear()
+		segEnds.Clear()
+	}
+
+	// Slow path for repeated slashes, trailing slashes, or `.`/`..` resolution.
+	let rawStarts = List[I64].WithCapacity(8)
+	let rawEnds = List[I64].WithCapacity(8)
+	var i: I64 = 0
+	for i < n {
+		for i < n && raw[i] == b'/' {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		var j = i
+		for j < n && raw[j] != b'/' {
+			j += 1
+		}
+		let slen = j - i
+		if slen == 1 && raw[i] == b'.' {
+			// ignore '.'
+		} else if slen == 2 && raw[i] == b'.' && raw[i + 1] == b'.' {
+			if rawStarts.Len() > 0 {
+				_ = rawStarts.Pop()
+				_ = rawEnds.Pop()
+				_ = segStarts.Pop()
+				_ = segEnds.Pop()
+			}
+		} else {
+			let .(ds, de) = try DecodeSegmentIntoScratch(raw[i..j], scratchBytes)
+			rawStarts.Push(i)
+			rawEnds.Push(j)
+			segStarts.Push(ds)
+			segEnds.Push(de)
+		}
+		i = j
+	}
+	if rawStarts.Len() == 0 {
+		return .Ok("/")
+	}
+	let sb = StringBuilder.New()
+	var k: I64 = 0
+	for k < rawStarts.Len() {
+		sb.AppendByte(b'/')
+		sb.Append(rawPath[rawStarts[k]..rawEnds[k]])
+		k += 1
+	}
+	.Ok(sb.Build())
+}

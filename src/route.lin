@@ -1,6 +1,91 @@
-// Route entries, match cache structures, and dispatch plan types.
+// Route entries, zero-alloc Slice[U8] trie edge/method slot tables, match cache structures,
+// and dispatch plan types.
 
-import std.http
+struct StaticEdge {
+	seg: String
+	child: I64
+}
+
+/// Fixed-slot method dispatch table (`0=GET, 1=POST, 2=PUT, 3=DELETE, 4=PATCH, 5=HEAD, 6=OPTIONS, 7=*`)
+/// avoiding `Map[String, I64]` allocation and hashing on every standard HTTP verb.
+struct MethodSlots {
+	slots: Array[I64, 8]
+	custom: ?Map[String, I64] = .None
+}
+
+def MethodSlots {
+	fun Empty() -> MethodSlots {
+		MethodSlots{ slots: [-1, -1, -1, -1, -1, -1, -1, -1]; custom: .None }
+	}
+
+	fun SetIfAbsent(var self, method: String, routeIdx: I64) {
+		let idx = MethodSlotIndex(method)
+		if idx >= 0 {
+			if self.slots[idx] < 0 {
+				self.slots[idx] = routeIdx
+			}
+			return
+		}
+		match self.custom {
+			.Some(m) => {
+				if !m.Has(method) {
+					m.Set(method, routeIdx)
+				}
+			}
+			.None => {
+				let m: Map[String, I64] = [:]
+				m.Set(method, routeIdx)
+				self.custom = .Some(m)
+			}
+		}
+	}
+
+	@NoGC
+	fun LookupFast(self, slotIdx: I64, reqMethod: String) -> I64 {
+		if slotIdx >= 0 {
+			let direct = self.slots[slotIdx]
+			if direct >= 0 {
+				return direct
+			}
+			if slotIdx == 5 {
+				let getIdx = self.slots[0]
+				if getIdx >= 0 {
+					return getIdx
+				}
+			}
+			return self.slots[7]
+		}
+		match self.custom {
+			.Some(m) => {
+				if let .Some(idx) = m.Get(reqMethod) {
+					return idx
+				}
+			}
+			.None => {}
+		}
+		self.slots[7]
+	}
+
+	fun CollectAllowed(self, var stdMask: Array[Bool, 7], customOut: List[String]) {
+		var i: I64 = 0
+		for i < 7 {
+			if self.slots[i] >= 0 {
+				stdMask[i] = true
+			}
+			i += 1
+		}
+		match self.custom {
+			.Some(m) => {
+				for method, _ in m {
+					if method != "*" {
+						customOut.Push(method)
+					}
+				}
+			}
+			.None => {}
+		}
+	}
+}
 
 struct Route {
 	method: String
@@ -28,14 +113,20 @@ struct CachedRouteMatch {
 	bestIdx: I64
 	methodNotAllowed: Bool
 	allowMethods: String
-	paramPairs: ?List[ParamPair]
+	paramCount: I64 = 0
+	param0Name: String = ""
+	param0Val: String = ""
+	param1Name: String = ""
+	param1Val: String = ""
+	paramPairs: ?List[ParamPair] = .None
 }
 
 struct PathCacheEntry {
 	normPath: String
-	reqSegs: List[String]
-	hasFirst: Bool
-	firstMethod: String
+	isCanonical: Bool = false
+	reqSegs: ?List[String] = .None
+	hasFirst: Bool = false
+	firstMethod: String = ""
 	firstMatch: CachedRouteMatch
 	extraMatches: ?Map[String, CachedRouteMatch] = .None
 }
@@ -44,17 +135,16 @@ struct PathCacheEntry {
 struct DispatchPlan {
 	normPath: String = "/"
 	rawQuery: String = ""
+	paramCount: I64 = 0
+	param0Name: String = ""
+	param0Val: String = ""
+	param1Name: String = ""
+	param1Val: String = ""
 	paramPairs: ?List[ParamPair] = .None
 	methodNotAllowed: Bool = false
 	allowMethods: String = ""
 	badRequest: Bool = false
 	chain: Handler
-}
-
-struct DispatchPlanBox {
-	val: DispatchPlan
-	panicked: Bool
-	panicMsg: String
 }
 
 const MAX_PATH_CACHE: I64 = 256
@@ -64,57 +154,240 @@ fun ClearPathCache(cache: Map[String, PathCacheEntry]) {
 	if cache.Len() == 0 {
 		return
 	}
-	let keys = cache.Keys()
-	for k in keys {
-		_ = cache.Delete(k)
-	}
+	cache.Clear()
 }
 
-fun BuildParamPairsForRoute(route: Route, reqSegs: List[String]) -> ?List[ParamPair] {
+/// Extracts matched `:param` / `*wildcard` entries directly from byte-slice segment spans
+/// into inline `CachedRouteMatch` slots (`0` `List[ParamPair]` allocation for `<= 2` params!).
+fun BuildCachedMatchFromSpans(
+	bestIdx: I64,
+	route: Route,
+	buf: Slice[U8],
+	starts: Slice[I64],
+	ends: Slice[I64],
+	segCount: I64,
+) -> CachedRouteMatch {
 	let slots = route.paramSlots
+	let slotCount = slots.Len()
 	let wildIdx = route.wildIdx
 	let wildName = route.wildName
 	let hasWild = wildIdx >= 0 && wildName != ""
-	if slots.Len() == 0 && !hasWild {
-		return .None
+	let totalParams = slotCount + (if hasWild { 1 } else { 0 })
+	if totalParams == 0 {
+		return CachedRouteMatch{ bestIdx: bestIdx; methodNotAllowed: false; allowMethods: "" }
+	}
+
+	let wildVal = if !hasWild {
+		""
+	} else if wildIdx >= segCount {
+		""
+	} else if segCount - wildIdx == 1 {
+		String.FromBytes(buf[starts[wildIdx]..ends[wildIdx]])
+	} else {
+		let sb = StringBuilder.New()
+		var k = wildIdx
+		for k < segCount {
+			if k > wildIdx {
+				sb.AppendByte(b'/')
+			}
+			sb.Append(String.FromBytes(buf[starts[k]..ends[k]]))
+			k += 1
+		}
+		sb.Build()
+	}
+
+	if totalParams == 1 {
+		if slotCount == 1 {
+			let s0 = slots[0]
+			return CachedRouteMatch{
+				bestIdx: bestIdx
+				methodNotAllowed: false
+				allowMethods: ""
+				paramCount: 1
+				param0Name: s0.name
+				param0Val: String.FromBytes(buf[starts[s0.segIdx]..ends[s0.segIdx]])
+			}
+		}
+		return CachedRouteMatch{
+			bestIdx: bestIdx
+			methodNotAllowed: false
+			allowMethods: ""
+			paramCount: 1
+			param0Name: wildName
+			param0Val: wildVal
+		}
+	}
+
+	if totalParams == 2 {
+		let s0 = slots[0]
+		let v0 = String.FromBytes(buf[starts[s0.segIdx]..ends[s0.segIdx]])
+		if slotCount == 2 {
+			let s1 = slots[1]
+			return CachedRouteMatch{
+				bestIdx: bestIdx
+				methodNotAllowed: false
+				allowMethods: ""
+				paramCount: 2
+				param0Name: s0.name
+				param0Val: v0
+				param1Name: s1.name
+				param1Val: String.FromBytes(buf[starts[s1.segIdx]..ends[s1.segIdx]])
+			}
+		}
+		return CachedRouteMatch{
+			bestIdx: bestIdx
+			methodNotAllowed: false
+			allowMethods: ""
+			paramCount: 2
+			param0Name: s0.name
+			param0Val: v0
+			param1Name: wildName
+			param1Val: wildVal
+		}
+	}
+
+	let pairs: List[ParamPair] = List[ParamPair].WithCapacity(totalParams)
+	var i: I64 = 0
+	for i < slotCount {
+		let slot = slots[i]
+		pairs.Push(ParamPair{
+			name: slot.name
+			value: String.FromBytes(buf[starts[slot.segIdx]..ends[slot.segIdx]])
+		})
+		i += 1
+	}
+	if hasWild {
+		pairs.Push(ParamPair{ name: wildName; value: wildVal })
+	}
+	CachedRouteMatch{
+		bestIdx: bestIdx
+		methodNotAllowed: false
+		allowMethods: ""
+		paramCount: totalParams
+		paramPairs: .Some(pairs)
+	}
+}
+
+fun BuildCachedMatchFromSegs(bestIdx: I64, route: Route, reqSegs: List[String]) -> CachedRouteMatch {
+	let slots = route.paramSlots
+	let slotCount = slots.Len()
+	let wildIdx = route.wildIdx
+	let wildName = route.wildName
+	let hasWild = wildIdx >= 0 && wildName != ""
+	let totalParams = slotCount + (if hasWild { 1 } else { 0 })
+	if totalParams == 0 {
+		return CachedRouteMatch{ bestIdx: bestIdx; methodNotAllowed: false; allowMethods: "" }
 	}
 	let rLen = reqSegs.Len()
-	let capacity = slots.Len() + (if hasWild { 1 } else { 0 })
-	let pairs: List[ParamPair] = List[ParamPair].WithCapacity(capacity)
-	var i = 0
-	for i < slots.Len() {
+	let wildVal = if !hasWild {
+		""
+	} else if wildIdx >= rLen {
+		""
+	} else if rLen - wildIdx == 1 {
+		reqSegs[wildIdx]
+	} else {
+		let sb = StringBuilder.New()
+		var k = wildIdx
+		for k < rLen {
+			if k > wildIdx {
+				sb.AppendByte(b'/')
+			}
+			sb.Append(reqSegs[k])
+			k += 1
+		}
+		sb.Build()
+	}
+	if totalParams == 1 {
+		if slotCount == 1 {
+			let s0 = slots[0]
+			return CachedRouteMatch{
+				bestIdx: bestIdx
+				methodNotAllowed: false
+				allowMethods: ""
+				paramCount: 1
+				param0Name: s0.name
+				param0Val: reqSegs[s0.segIdx]
+			}
+		}
+		return CachedRouteMatch{
+			bestIdx: bestIdx
+			methodNotAllowed: false
+			allowMethods: ""
+			paramCount: 1
+			param0Name: wildName
+			param0Val: wildVal
+		}
+	}
+	if totalParams == 2 {
+		let s0 = slots[0]
+		if slotCount == 2 {
+			let s1 = slots[1]
+			return CachedRouteMatch{
+				bestIdx: bestIdx
+				methodNotAllowed: false
+				allowMethods: ""
+				paramCount: 2
+				param0Name: s0.name
+				param0Val: reqSegs[s0.segIdx]
+				param1Name: s1.name
+				param1Val: reqSegs[s1.segIdx]
+			}
+		}
+		return CachedRouteMatch{
+			bestIdx: bestIdx
+			methodNotAllowed: false
+			allowMethods: ""
+			paramCount: 2
+			param0Name: s0.name
+			param0Val: reqSegs[s0.segIdx]
+			param1Name: wildName
+			param1Val: wildVal
+		}
+	}
+	let pairs: List[ParamPair] = List[ParamPair].WithCapacity(totalParams)
+	var i: I64 = 0
+	for i < slotCount {
 		let slot = slots[i]
 		pairs.Push(ParamPair{ name: slot.name; value: reqSegs[slot.segIdx] })
 		i += 1
 	}
 	if hasWild {
-		let value = if wildIdx >= rLen {
-			""
-		} else if rLen - wildIdx == 1 {
-			reqSegs[wildIdx]
-		} else {
-			let sb = StringBuilder.New()
-			var k = wildIdx
-			for k < rLen {
-				if k > wildIdx {
-					sb.AppendByte(b'/')
-				}
-				sb.Append(reqSegs[k])
-				k += 1
-			}
-			sb.Build()
-		}
-		pairs.Push(ParamPair{ name: wildName; value: value })
+		pairs.Push(ParamPair{ name: wildName; value: wildVal })
 	}
-	.Some(pairs)
+	CachedRouteMatch{
+		bestIdx: bestIdx
+		methodNotAllowed: false
+		allowMethods: ""
+		paramCount: totalParams
+		paramPairs: .Some(pairs)
+	}
 }
 
-fun BuildParamsFromPairs(pairs: List[ParamPair]) -> Map[String, String] {
-	let params: Map[String, String] = Map[String, String].WithCapacity(pairs.Len())
-	for pair in pairs {
-		params.Set(pair.name, pair.value)
+fun BuildParamsFromPlan(plan: DispatchPlan) -> Map[String, String] {
+	if plan.paramCount == 0 {
+		return Map[String, String].New()
 	}
-	params
+	if plan.paramCount == 1 {
+		let params: Map[String, String] = Map[String, String].WithCapacity(1)
+		params.Set(plan.param0Name, plan.param0Val)
+		return params
+	}
+	if plan.paramCount == 2 {
+		let params: Map[String, String] = Map[String, String].WithCapacity(2)
+		params.Set(plan.param0Name, plan.param0Val)
+		params.Set(plan.param1Name, plan.param1Val)
+		return params
+	}
+	match plan.paramPairs {
+		.Some(pairs) => {
+			let params: Map[String, String] = Map[String, String].WithCapacity(pairs.Len())
+			for pair in pairs {
+				params.Set(pair.name, pair.value)
+			}
+			params
+		}
+		.None => Map[String, String].New()
+	}
 }
 
 fun MakeRoute(method: String, pattern: String, middlewares: List[Middleware], handler: Handler) -> Route {

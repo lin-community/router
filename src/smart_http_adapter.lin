@@ -196,31 +196,46 @@ pub fun SmartCtxToStdRequest(ctx: smart_http.RequestCtx) -> http.Request {
 	} else {
 		"/"
 	}
-	let headers: Map[String, String] = [:]
 	let hdrs = ctx.Headers()
-	var i: I64 = 0
-	for i < hdrs.Len() {
-		let h = hdrs[i]
-		match LookupHeaderCI(headers, h.name) {
-			.Some(existing) => {
-				let sep = if AsciiEqualFold(h.name, "cookie") {
-					"; "
-				} else {
-					", "
+	let hdrLen = hdrs.Len()
+	let headers: Map[String, String] = if hdrLen == 0 {
+		Map[String, String].New()
+	} else {
+		let m: Map[String, String] = Map[String, String].WithCapacity(hdrLen)
+		var i: I64 = 0
+		for i < hdrLen {
+			let h = hdrs[i]
+			if m.Len() == 0 {
+				m.Set(h.name, h.value)
+			} else {
+				match LookupHeaderCI(m, h.name) {
+					.Some(existing) => {
+						let sep = if AsciiEqualFold(h.name, "cookie") {
+							"; "
+						} else {
+							", "
+						}
+						SetHeaderCI(m, h.name, existing + sep + h.value)
+					}
+					.None => {
+						m.Set(h.name, h.value)
+					}
 				}
-				SetHeaderCI(headers, h.name, existing + sep + h.value)
 			}
-			.None => {
-				headers.Set(h.name, h.value)
-			}
+			i += 1
 		}
-		i += 1
+		m
+	}
+	let body = if ctx.Body().Len() == 0 {
+		""
+	} else {
+		ctx.BodyString()
 	}
 	http.Request{
 		method: ctx.Method().AsStr()
 		path: target
 		headers: headers
-		body: ctx.BodyString()
+		body: body
 	}
 }
 
@@ -230,33 +245,41 @@ pub fun SmartCtxToStdRequest(ctx: smart_http.RequestCtx) -> http.Request {
 /// headers, preserves regular response/middleware headers, verifies the file is a regular
 /// non-symlink file, and schedules zero-copy `ctx.SendFileRange`.
 pub fun WriteStdResponseToSmartCtx(resp: http.Response, var ctx: smart_http.RequestCtx) {
-	if let .Some(filePath) = LookupHeaderCI(resp.headers, ROUTER_SENDFILE_PATH_HDR) {
-		let offset = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_OFFSET_HDR) {
-			.Some(s) => ParseStrictInt64(s) ?? 0
-			.None => 0
+	if resp.headers.Len() > 0 {
+		let sendFilePath = match resp.headers.Get(ROUTER_SENDFILE_PATH_HDR) {
+			.Some(p) => .Some(p)
+			.None => LookupHeaderCI(resp.headers, ROUTER_SENDFILE_PATH_HDR)
 		}
-		let count = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_COUNT_HDR) {
-			.Some(s) => ParseStrictInt64(s) ?? -1
-			.None => -1
-		}
-		let ctype = LookupHeaderCI(resp.headers, ROUTER_SENDFILE_CTYPE_HDR) ?? ""
-		for k, v in resp.headers {
-			if !IsInternalSendFileHeader(k) && !AsciiEqualFold(k, "Content-Length") {
-				ctx.SetHeader(k, v)
+		if let .Some(filePath) = sendFilePath {
+			let offset = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_OFFSET_HDR) {
+				.Some(s) => ParseStrictInt64(s) ?? 0
+				.None => 0
 			}
-		}
-		match SmartHttpSendFileRange(var ctx, resp.status, filePath, offset, count, ctype) {
-			.Ok(_) => return
-			.Err(e) => {
-				ctx.Text(e.statusCode, e.message)
-				return
+			let count = match LookupHeaderCI(resp.headers, ROUTER_SENDFILE_COUNT_HDR) {
+				.Some(s) => ParseStrictInt64(s) ?? -1
+				.None => -1
+			}
+			let ctype = LookupHeaderCI(resp.headers, ROUTER_SENDFILE_CTYPE_HDR) ?? ""
+			for k, v in resp.headers {
+				if !IsInternalSendFileHeader(k) && !AsciiEqualFold(k, "Content-Length") {
+					ctx.SetHeader(k, v)
+				}
+			}
+			match SmartHttpSendFileRange(var ctx, resp.status, filePath, offset, count, ctype) {
+				.Ok(_) => return
+				.Err(e) => {
+					ctx.Text(e.statusCode, e.message)
+					return
+				}
 			}
 		}
 	}
 	ctx.SetStatus(resp.status)
-	for k, v in resp.headers {
-		if !IsInternalSendFileHeader(k) {
-			ctx.SetHeader(k, v)
+	if resp.headers.Len() > 0 {
+		for k, v in resp.headers {
+			if !IsInternalSendFileHeader(k) {
+				ctx.SetHeader(k, v)
+			}
 		}
 	}
 	if resp.body.Len() > 0 {

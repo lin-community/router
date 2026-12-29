@@ -157,6 +157,206 @@ fun NormalizeMethod(method: String) -> String {
 	m
 }
 
+/// Maps the 7 standard HTTP methods + wildcard `"*"` to fixed array slots `0..=7`, or `-1` for custom verbs.
+@NoGC
+fun MethodSlotIndex(method: String) -> I64 {
+	let n = method.Len()
+	if n == 3 {
+		if method == "GET" {
+			return 0
+		}
+		if method == "PUT" {
+			return 2
+		}
+		return -1
+	}
+	if n == 4 {
+		if method == "POST" {
+			return 1
+		}
+		if method == "HEAD" {
+			return 5
+		}
+		return -1
+	}
+	if n == 1 && method.ByteAt(0) == b'*' {
+		return 7
+	}
+	if n == 5 && method == "PATCH" {
+		return 4
+	}
+	if n == 6 && method == "DELETE" {
+		return 3
+	}
+	if n == 7 && method == "OPTIONS" {
+		return 6
+	}
+	-1
+}
+
+/// Zero-allocation byte-slice equality using pinned raw pointers.
+@NoGC
+fun SliceEqBytes(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	if n == 0 {
+		return true
+	}
+	var eq = true
+	fixed (a) {
+		fixed (b) {
+			// SAFETY: both `a` and `b` are pinned by `fixed` and have identical length `n`.
+			unsafe {
+				let ap = a.AsPtr()
+				let bp = b.AsPtr()
+				var i: I64 = 0
+				for i < n {
+					if *(ap + i) != *(bp + i) {
+						eq = false
+						break
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	eq
+}
+
+/// Zero-allocation lexicographic byte-slice comparison (`< 0`, `0`, `> 0`) for sorted trie edge lookup.
+@NoGC
+fun SliceCmpBytes(a: Slice[U8], b: Slice[U8]) -> I64 {
+	let na = a.Len()
+	let nb = b.Len()
+	let minLen = if na < nb { na } else { nb }
+	var cmp: I64 = 0
+	if minLen > 0 {
+		fixed (a) {
+			fixed (b) {
+				// SAFETY: both `a` and `b` are pinned by `fixed` and `minLen <= min(a.Len(), b.Len())`.
+				unsafe {
+					let ap = a.AsPtr()
+					let bp = b.AsPtr()
+					var i: I64 = 0
+					for i < minLen {
+						let ca = *(ap + i)
+						let cb = *(bp + i)
+						if ca != cb {
+							cmp = ca as I64 - cb as I64
+							break
+						}
+						i += 1
+					}
+				}
+			}
+		}
+	}
+	if cmp != 0 {
+		return cmp
+	}
+	na - nb
+}
+
+/// Zero-allocation ASCII case-insensitive equality ignoring leading/trailing ASCII whitespace on both strings.
+@NoGC
+fun AsciiEqualFoldTrimmed(a: String, b: String) -> Bool {
+	let na = a.Len()
+	let nb = b.Len()
+	var matched = false
+	fixed (a) {
+		fixed (b) {
+			// SAFETY: both `a` and `b` are pinned by `fixed`; trimmed indices stay strictly within `[0, len)`.
+			unsafe {
+				let ap = a.AsPtr()
+				let bp = b.AsPtr()
+				var aStart: I64 = 0
+				var aEnd = na
+				for aStart < aEnd {
+					let c = *(ap + aStart)
+					if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+						aStart += 1
+					} else {
+						break
+					}
+				}
+				for aEnd > aStart {
+					let c = *(ap + aEnd - 1)
+					if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+						aEnd -= 1
+					} else {
+						break
+					}
+				}
+				var bStart: I64 = 0
+				var bEnd = nb
+				for bStart < bEnd {
+					let c = *(bp + bStart)
+					if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+						bStart += 1
+					} else {
+						break
+					}
+				}
+				for bEnd > bStart {
+					let c = *(bp + bEnd - 1)
+					if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+						bEnd -= 1
+					} else {
+						break
+					}
+				}
+				let lenA = aEnd - aStart
+				if lenA == bEnd - bStart {
+					matched = true
+					var i: I64 = 0
+					for i < lenA {
+						var ca = *(ap + aStart + i)
+						var cb = *(bp + bStart + i)
+						if ca >= b'A' && ca <= b'Z' {
+							ca += 32u8
+						}
+						if cb >= b'A' && cb <= b'Z' {
+							cb += 32u8
+						}
+						if ca != cb {
+							matched = false
+							break
+						}
+						i += 1
+					}
+				}
+			}
+		}
+	}
+	matched
+}
+
+@NoGC
+fun SliceHasByte(s: Slice[U8], target: U8) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return false
+	}
+	var found = false
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed` and `i < n == s.Len()`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				if *(sp + i) == target {
+					found = true
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	found
+}
+
 @NoGC
 fun CountByte(s: String, target: U8) -> I64 {
 	var count: I64 = 0

@@ -12,18 +12,28 @@ pub struct Router {
 	prefix: String
 	isGroup: Bool
 	// Precompiled segment trie + O(1) exact static table shared by all scoped views of this router.
-	// Node 0 is the root; the parallel lists grow in lockstep under `cacheMu`.
-	staticRoutes: Map[String, Map[String, I64]] = [:]
-	trieStatic: List[Map[String, I64]]
+	// Node 0 is the root; parallel lists grow in lockstep under `cacheMu`.
+	staticRoutes: Map[String, MethodSlots] = [:]
+	trieStatic: List[List[StaticEdge]] = [[]]
 	trieParam: List[I64]
 	trieParamNames: List[Map[String, String]] = []
-	trieTerminal: List[Map[String, I64]]
-	trieWild: List[Map[String, I64]]
+	trieTerminal: List[MethodSlots] = [MethodSlots.Empty()]
+	trieWild: List[MethodSlots] = [MethodSlots.Empty()]
 	trieWildNames: List[Map[String, String]] = []
 	notAllowedCache: List[NotFoundEntry] = []
 	pathCache: Map[String, PathCacheEntry] = [:]
+	scratchBytes: List[U8] = []
+	scratchStarts: List[I64] = []
+	scratchEnds: List[I64] = []
 	cacheMu: Mutex[Bool]
 }
+
+const STANDARD_METHOD_NAMES: Array[String, 7] = [
+	"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+]
+// Sorted ASCII order of standard HTTP methods for zero-alloc `Allow` header building:
+// DELETE (3), GET (0), HEAD (5), OPTIONS (6), PATCH (4), POST (1), PUT (2)
+const SORTED_STD_METHOD_ORDER: Array[I64, 7] = [3, 0, 5, 6, 4, 1, 2]
 
 def Router {
 	/// Creates an empty `Router` with the default `404 Not Found` handler.
@@ -42,19 +52,22 @@ def Router {
 			prefix: "/"
 			isGroup: false
 			staticRoutes: [:]
-			trieStatic: [[:]]
+			trieStatic: [[]]
 			trieParam: [-1]
 			trieParamNames: [[:]]
-			trieTerminal: [[:]]
-			trieWild: [[:]]
+			trieTerminal: [MethodSlots.Empty()]
+			trieWild: [MethodSlots.Empty()]
 			trieWildNames: [[:]]
+			notAllowedCache: []
 			pathCache: [:]
+			scratchBytes: List[U8].WithCapacity(128)
+			scratchStarts: List[I64].WithCapacity(16)
+			scratchEnds: List[I64].WithCapacity(16)
 			cacheMu: Mutex[Bool].New(false)
 		}
 	}
 
 	/// Appends a middleware to this router (or to this `WithPrefix` / `WithMiddleware` group scope).
-
 	pub fun Use(var self, mw: Middleware) {
 		let s = self
 		s.cacheMu.With { _ =>
@@ -67,7 +80,6 @@ def Router {
 	}
 
 	/// Returns a scoped `Router` view sharing this router's route table under `prefix`, isolating group middlewares.
-
 	pub fun WithPrefix(self, prefix: String) -> Router {
 		Router{
 			routes: self.routes
@@ -83,13 +95,16 @@ def Router {
 			trieTerminal: self.trieTerminal
 			trieWild: self.trieWild
 			trieWildNames: self.trieWildNames
+			notAllowedCache: self.notAllowedCache
 			pathCache: self.pathCache
+			scratchBytes: self.scratchBytes
+			scratchStarts: self.scratchStarts
+			scratchEnds: self.scratchEnds
 			cacheMu: self.cacheMu
 		}
 	}
 
 	/// Returns a scoped `Router` view sharing this router's route table with `mw` appended to its group middleware chain.
-
 	pub fun WithMiddleware(self, mw: Middleware) -> Router {
 		let mws = CopyMiddlewares(self.groupMiddlewares)
 		mws.Push(mw)
@@ -107,7 +122,11 @@ def Router {
 			trieTerminal: self.trieTerminal
 			trieWild: self.trieWild
 			trieWildNames: self.trieWildNames
+			notAllowedCache: self.notAllowedCache
 			pathCache: self.pathCache
+			scratchBytes: self.scratchBytes
+			scratchStarts: self.scratchStarts
+			scratchEnds: self.scratchEnds
 			cacheMu: self.cacheMu
 		}
 	}
@@ -140,7 +159,6 @@ def Router {
 	}
 
 	/// Replaces the fallback `404 Not Found` handler invoked when no route matches the request path.
-
 	pub fun SetNotFound(var self, handler: (Context) -> http.Response) {
 		let s = self
 		s.cacheMu.With { _ =>
@@ -150,13 +168,74 @@ def Router {
 
 	fun AddTrieNode(self) -> I64 {
 		let idx = self.trieStatic.Len()
-		self.trieStatic.Push([:])
+		self.trieStatic.Push([])
 		self.trieParam.Push(-1)
 		self.trieParamNames.Push([:])
-		self.trieTerminal.Push([:])
-		self.trieWild.Push([:])
+		self.trieTerminal.Push(MethodSlots.Empty())
+		self.trieWild.Push(MethodSlots.Empty())
 		self.trieWildNames.Push([:])
 		idx
+	}
+
+	/// Zero-allocation byte-slice static edge lookup: linear scan for small fanout (`<= 8`),
+	/// binary search over lexicographically sorted edges for large fanout (`> 8`).
+	fun FindStaticChildBytes(self, node: I64, segBytes: Slice[U8]) -> I64 {
+		let edges = self.trieStatic[node]
+		let n = edges.Len()
+		if n == 0 {
+			return -1
+		}
+		if n <= 8 {
+			let sLen = segBytes.Len()
+			let first = if sLen > 0 { segBytes[0] } else { 0u8 }
+			var i: I64 = 0
+			for i < n {
+				let eb = edges[i].seg.Bytes()
+				if eb.Len() == sLen && (sLen == 0 || eb[0] == first) && SliceEqBytes(eb, segBytes) {
+					return edges[i].child
+				}
+				i += 1
+			}
+			return -1
+		}
+		var lo: I64 = 0
+		var hi = n - 1
+		for lo <= hi {
+			let mid = lo + ((hi - lo) >> 1)
+			let cmp = SliceCmpBytes(edges[mid].seg.Bytes(), segBytes)
+			if cmp == 0 {
+				return edges[mid].child
+			}
+			if cmp < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		-1
+	}
+
+	fun InsertStaticEdgeSorted(self, node: I64, seg: String, child: I64) {
+		let edges = self.trieStatic[node]
+		let segBytes = seg.Bytes()
+		let n = edges.Len()
+		// Find insertion point keeping `edges` sorted by `SliceCmpBytes`.
+		var pos = n
+		var i: I64 = 0
+		for i < n {
+			if SliceCmpBytes(edges[i].seg.Bytes(), segBytes) > 0 {
+				pos = i
+				break
+			}
+			i += 1
+		}
+		edges.Push(StaticEdge{ seg: seg; child: child })
+		var k = n
+		for k > pos {
+			edges.Set(k, edges[k - 1])
+			k -= 1
+		}
+		edges.Set(pos, StaticEdge{ seg: seg; child: child })
 	}
 
 	fun CheckRouteConflict(self, route: Route) -> Unit ! RouteError {
@@ -185,12 +264,11 @@ def Router {
 				}
 				node = child
 			} else {
-				match self.trieStatic[node].Get(ps.text) {
-					.Some(child) => {
-						node = child
-					}
-					.None => return .Ok(.())
+				let child = self.FindStaticChildBytes(node, ps.text.Bytes())
+				if child < 0 {
+					return .Ok(.())
 				}
+				node = child
 			}
 			i += 1
 		}
@@ -199,17 +277,12 @@ def Router {
 
 	fun InsertRouteIndex(self, routeIdx: I64, route: Route) {
 		if route.isStatic {
-			let stTable = match self.staticRoutes.Get(route.staticPath) {
+			var entry = match self.staticRoutes.Get(route.staticPath) {
 				.Some(existing) => existing
-				.None => {
-					let created: Map[String, I64] = [:]
-					self.staticRoutes.Set(route.staticPath, created)
-					created
-				}
+				.None => MethodSlots.Empty()
 			}
-			if !stTable.Has(route.method) {
-				stTable.Set(route.method, routeIdx)
-			}
+			entry.SetIfAbsent(route.method, routeIdx)
+			self.staticRoutes.Set(route.staticPath, entry)
 		}
 		var node: I64 = 0
 		let segs = route.segs
@@ -217,10 +290,9 @@ def Router {
 		for i < segs.Len() {
 			let ps = segs[i]
 			if ps.kind == SEG_WILDCARD {
-				let table = self.trieWild[node]
-				if !table.Has(route.method) {
-					table.Set(route.method, routeIdx)
-				}
+				var slots = self.trieWild[node]
+				slots.SetIfAbsent(route.method, routeIdx)
+				self.trieWild.Set(node, slots)
 				self.trieWildNames[node].Set(route.method, ps.text)
 				return
 			}
@@ -233,29 +305,27 @@ def Router {
 				}
 				node = child
 			} else {
-				let edges = self.trieStatic[node]
-				if let .Some(child) = edges.Get(ps.text) {
-					node = child
+				let existing = self.FindStaticChildBytes(node, ps.text.Bytes())
+				if existing >= 0 {
+					node = existing
 				} else {
 					let child = self.AddTrieNode()
-					edges.Set(ps.text, child)
+					self.InsertStaticEdgeSorted(node, ps.text, child)
 					node = child
 				}
 			}
 			i += 1
 		}
-		let table = self.trieTerminal[node]
-		if !table.Has(route.method) {
-			table.Set(route.method, routeIdx)
-		}
+		var term = self.trieTerminal[node]
+		term.SetIfAbsent(route.method, routeIdx)
+		self.trieTerminal.Set(node, term)
 	}
 
 	fun TryUpsertRoute(var self, route: Route) -> Unit ! RouteError {
 		// Route table mutations share the cache lock with `Dispatch`: clearing `pathCache` and
 		// updating the route/trie/static tables must be atomic with respect to concurrent matching.
 		let s = self
-		let conflictErr: ^?RouteError = box .None
-		s.cacheMu.With { _ =>
+		let conflictErr: ?RouteError = s.cacheMu.With { _ =>
 			var existing: I64 = -1
 			var i = 0
 			for i < s.routes.Len() {
@@ -270,6 +340,7 @@ def Router {
 				ClearPathCache(s.pathCache)
 				// Same method+pattern has the same shape, so trie & static indexes still point at `existing`.
 				s.routes.Set(existing, route)
+				.None
 			} else {
 				match s.CheckRouteConflict(route) {
 					.Ok(_) => {
@@ -277,14 +348,13 @@ def Router {
 						let idx = s.routes.Len()
 						s.routes.Push(route)
 						s.InsertRouteIndex(idx, route)
+						.None
 					}
-					.Err(e) => {
-						*conflictErr = .Some(e)
-					}
+					.Err(e) => .Some(e)
 				}
 			}
 		}
-		match *conflictErr {
+		match conflictErr {
 			.Some(e) => .Err(e)
 			.None => .Ok(.())
 		}
@@ -354,164 +424,274 @@ def Router {
 	}
 
 	/// Registers a `GET` route handler.
-
 	pub fun Get(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("GET", pattern, handler)
 	}
 
 	/// Registers a `POST` route handler.
-
 	pub fun Post(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("POST", pattern, handler)
 	}
 
 	/// Registers a `PUT` route handler.
-
 	pub fun Put(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("PUT", pattern, handler)
 	}
 
 	/// Registers a `DELETE` route handler.
-
 	pub fun Delete(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("DELETE", pattern, handler)
 	}
 
 	/// Registers a `PATCH` route handler.
-
 	pub fun Patch(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("PATCH", pattern, handler)
 	}
 
 	/// Registers an explicit `HEAD` route handler (taking precedence over automatic `GET` fallback).
-
 	pub fun Head(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("HEAD", pattern, handler)
 	}
 
 	/// Registers an `OPTIONS` route handler.
-
 	pub fun Options(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("OPTIONS", pattern, handler)
 	}
 
 	/// Registers a catch-all method handler matching any HTTP verb on `pattern`.
-
 	pub fun Any(var self, pattern: String, handler: (Context) -> http.Response) {
 		self.Handle("*", pattern, handler)
 	}
 
 	/// Returns the number of registered routes in this router.
-
 	pub fun RouteCount(self) -> I64 {
 		self.routes.Len()
 	}
 
-	fun LookupMethodAt(self, table: Map[String, I64], reqMethod: String) -> I64 {
-		if let .Some(idx) = table.Get(reqMethod) {
-			return idx
-		}
-		if reqMethod == "HEAD" {
-			if let .Some(idx) = table.Get("GET") {
-				return idx
-			}
-		}
-		if let .Some(idx) = table.Get("*") {
-			return idx
-		}
-		-1
-	}
-
-	fun FindBestRoute(self, node: I64, segs: List[String], segIdx: I64, reqMethod: String) -> I64 {
-		if segIdx >= segs.Len() {
-			let terminalIdx = self.LookupMethodAt(self.trieTerminal[node], reqMethod)
+	/// Zero-allocation trie match over byte-slice segment spans (`buf[starts[i]..ends[i]]`).
+	fun FindBestRouteSpans(
+		self,
+		node: I64,
+		buf: Slice[U8],
+		starts: Slice[I64],
+		ends: Slice[I64],
+		segCount: I64,
+		segIdx: I64,
+		slotIdx: I64,
+		reqMethod: String,
+	) -> I64 {
+		if segIdx >= segCount {
+			let terminalIdx = self.trieTerminal[node].LookupFast(slotIdx, reqMethod)
 			if terminalIdx >= 0 {
 				return terminalIdx
 			}
-			return self.LookupMethodAt(self.trieWild[node], reqMethod)
+			return self.trieWild[node].LookupFast(slotIdx, reqMethod)
 		}
-		let seg = segs[segIdx]
-		// Specificity order at each segment: static > param > wildcard, matching the
-		// previous lexicographic segment-kind comparator.
-		if let .Some(child) = self.trieStatic[node].Get(seg) {
-			let found = self.FindBestRoute(child, segs, segIdx + 1, reqMethod)
+		let seg = buf[starts[segIdx]..ends[segIdx]]
+		// Specificity order at each segment: static > param > wildcard.
+		let staticChild = self.FindStaticChildBytes(node, seg)
+		if staticChild >= 0 {
+			let found = self.FindBestRouteSpans(
+				staticChild,
+				buf,
+				starts,
+				ends,
+				segCount,
+				segIdx + 1,
+				slotIdx,
+				reqMethod,
+			)
 			if found >= 0 {
 				return found
 			}
 		}
 		let paramChild = self.trieParam[node]
 		if paramChild >= 0 {
-			let found = self.FindBestRoute(paramChild, segs, segIdx + 1, reqMethod)
+			let found = self.FindBestRouteSpans(paramChild, buf, starts, ends, segCount, segIdx + 1, slotIdx, reqMethod)
 			if found >= 0 {
 				return found
 			}
 		}
-		self.LookupMethodAt(self.trieWild[node], reqMethod)
+		self.trieWild[node].LookupFast(slotIdx, reqMethod)
 	}
 
-	fun AddAllowedMethods(self, table: Map[String, I64], allowed: Map[String, Bool]) {
-		for method, _ in table {
-			if method != "*" {
-				allowed.Set(method, true)
-			}
-		}
-	}
-
-	fun CollectAllowedMethods(self, node: I64, segs: List[String], segIdx: I64, allowed: Map[String, Bool]) {
-		if segIdx >= segs.Len() {
-			self.AddAllowedMethods(self.trieTerminal[node], allowed)
-			self.AddAllowedMethods(self.trieWild[node], allowed)
+	fun CollectAllowedSpans(
+		self,
+		node: I64,
+		buf: Slice[U8],
+		starts: Slice[I64],
+		ends: Slice[I64],
+		segCount: I64,
+		segIdx: I64,
+		var stdMask: Array[Bool, 7],
+		customOut: List[String],
+	) {
+		if segIdx >= segCount {
+			self.trieTerminal[node].CollectAllowed(var stdMask, customOut)
+			self.trieWild[node].CollectAllowed(var stdMask, customOut)
 			return
 		}
-		let seg = segs[segIdx]
-		if let .Some(child) = self.trieStatic[node].Get(seg) {
-			self.CollectAllowedMethods(child, segs, segIdx + 1, allowed)
+		let seg = buf[starts[segIdx]..ends[segIdx]]
+		let staticChild = self.FindStaticChildBytes(node, seg)
+		if staticChild >= 0 {
+			self.CollectAllowedSpans(staticChild, buf, starts, ends, segCount, segIdx + 1, var stdMask, customOut)
 		}
 		let paramChild = self.trieParam[node]
 		if paramChild >= 0 {
-			self.CollectAllowedMethods(paramChild, segs, segIdx + 1, allowed)
+			self.CollectAllowedSpans(paramChild, buf, starts, ends, segCount, segIdx + 1, var stdMask, customOut)
 		}
-		self.AddAllowedMethods(self.trieWild[node], allowed)
+		self.trieWild[node].CollectAllowed(var stdMask, customOut)
 	}
 
-	fun AllowedMethodsFor(self, reqSegs: List[String]) -> String {
-		let allowed: Map[String, Bool] = [:]
-		self.CollectAllowedMethods(0, reqSegs, 0, allowed)
-		if allowed.Len() == 0 {
+	fun FormatAllowedMethods(self, stdMask: Array[Bool, 7], customOut: List[String]) -> String {
+		var stdCount: I64 = 0
+		var i: I64 = 0
+		for i < 7 {
+			if stdMask[i] {
+				stdCount += 1
+			}
+			i += 1
+		}
+		if stdCount == 0 && customOut.Len() == 0 {
 			return ""
+		}
+		// Zero-Map fast path when no custom HTTP verbs exist: emit in pre-sorted alphabetical order!
+		if customOut.Len() == 0 {
+			if stdCount == 1 {
+				i = 0
+				for i < 7 {
+					if stdMask[i] {
+						return STANDARD_METHOD_NAMES[i]
+					}
+					i += 1
+				}
+			}
+			let sb = StringBuilder.New()
+			var wrote = false
+			var oi: I64 = 0
+			for oi < 7 {
+				let idx = SORTED_STD_METHOD_ORDER[oi]
+				if stdMask[idx] {
+					if wrote {
+						sb.Append(", ")
+					}
+					sb.Append(STANDARD_METHOD_NAMES[idx])
+					wrote = true
+				}
+				oi += 1
+			}
+			return sb.Build()
+		}
+		let allowed: Map[String, Bool] = Map[String, Bool].WithCapacity(stdCount + customOut.Len())
+		i = 0
+		for i < 7 {
+			if stdMask[i] {
+				allowed.Set(STANDARD_METHOD_NAMES[i], true)
+			}
+			i += 1
+		}
+		for cm in customOut {
+			allowed.Set(cm, true)
 		}
 		let methods = allowed.Keys()
 		methods.Sort()
 		let sb = StringBuilder.New()
-		var i = 0
-		for i < methods.Len() {
-			if i > 0 {
+		var mi: I64 = 0
+		for mi < methods.Len() {
+			if mi > 0 {
 				sb.Append(", ")
 			}
-			sb.Append(methods[i])
-			i += 1
+			sb.Append(methods[mi])
+			mi += 1
 		}
 		sb.Build()
 	}
 
-	fun MatchRequest(self, reqSegs: List[String], reqMethod: String) -> CachedRouteMatch {
-		let bestIdx = self.FindBestRoute(0, reqSegs, 0, reqMethod)
+	fun MatchRequestSpans(
+		self,
+		buf: Slice[U8],
+		starts: Slice[I64],
+		ends: Slice[I64],
+		segCount: I64,
+		slotIdx: I64,
+		reqMethod: String,
+	) -> CachedRouteMatch {
+		let bestIdx = self.FindBestRouteSpans(0, buf, starts, ends, segCount, 0, slotIdx, reqMethod)
 		if bestIdx >= 0 {
-			let pairs = BuildParamPairsForRoute(self.routes[bestIdx], reqSegs)
-			return CachedRouteMatch{
-				bestIdx: bestIdx
-				methodNotAllowed: false
-				allowMethods: ""
-				paramPairs: pairs
-			}
+			return BuildCachedMatchFromSpans(bestIdx, self.routes[bestIdx], buf, starts, ends, segCount)
 		}
-		let allowMethods = self.AllowedMethodsFor(reqSegs)
+		var stdMask: Array[Bool, 7] = [false, false, false, false, false, false, false]
+		let customOut: List[String] = []
+		self.CollectAllowedSpans(0, buf, starts, ends, segCount, 0, var stdMask, customOut)
+		let allowMethods = self.FormatAllowedMethods(stdMask, customOut)
 		CachedRouteMatch{
 			bestIdx: -1
 			methodNotAllowed: allowMethods != ""
 			allowMethods: allowMethods
-			paramPairs: .None
 		}
+	}
+
+	/// Splits a validated canonical path (`IsCanonicalStaticPath(raw) == true`) into segment spans
+	/// on the stack (`Array[I64, 32]`, falling back to `self.scratchStarts/Ends` for >32 segments)
+	/// and runs zero-alloc trie matching + inline parameter extraction.
+	fun MatchCanonicalPathBytes(self, rawPath: String, slotIdx: I64, reqMethod: String) -> CachedRouteMatch {
+		let buf = rawPath.Bytes()
+		let n = buf.Len()
+		if n <= 1 {
+			let emptyIdx: Array[I64, 1] = [0]
+			return self.MatchRequestSpans(buf, emptyIdx[0..0], emptyIdx[0..0], 0, slotIdx, reqMethod)
+		}
+		var stackStarts: Array[I64, 32] = Array.Zero()
+		var stackEnds: Array[I64, 32] = Array.Zero()
+		var count: I64 = 0
+		var overflow = false
+		fixed (buf) {
+			// SAFETY: `buf` is pinned by `fixed`; `pos` and `end` stay strictly within `[1, n]` where `n == buf.Len()`.
+			unsafe {
+				let bp = buf.AsPtr()
+				var pos: I64 = 1
+				for pos < n {
+					var end = pos
+					for end < n && *(bp + end) != b'/' {
+						end += 1
+					}
+					if !overflow {
+						if count < 32 {
+							stackStarts[count] = pos
+							stackEnds[count] = end
+							count += 1
+						} else {
+							overflow = true
+							self.scratchStarts.Clear()
+							self.scratchEnds.Clear()
+							var ci: I64 = 0
+							for ci < 32 {
+								self.scratchStarts.Push(stackStarts[ci])
+								self.scratchEnds.Push(stackEnds[ci])
+								ci += 1
+							}
+							self.scratchStarts.Push(pos)
+							self.scratchEnds.Push(end)
+						}
+					} else {
+						self.scratchStarts.Push(pos)
+						self.scratchEnds.Push(end)
+					}
+					pos = end + 1
+				}
+			}
+		}
+		if !overflow {
+			return self.MatchRequestSpans(buf, stackStarts[0..count], stackEnds[0..count], count, slotIdx, reqMethod)
+		}
+		self.MatchRequestSpans(
+			buf,
+			self.scratchStarts.AsSlice(),
+			self.scratchEnds.AsSlice(),
+			self.scratchStarts.Len(),
+			slotIdx,
+			reqMethod,
+		)
 	}
 
 	fun ResolveRouteChain(self, bestIdx: I64) -> Handler {
@@ -529,191 +709,215 @@ def Router {
 		}
 	}
 
+	fun ResolveNotAllowedOrNotFoundChain(self, methodNotAllowed: Bool) -> Handler {
+		let mwsLen = self.middlewares.Len()
+		if methodNotAllowed {
+			let cache = self.notAllowedCache
+			if cache.Len() > 0 && cache[0].cachedMwLen == mwsLen {
+				return cache[0].cachedChain
+			}
+			let composed = ComposeChain(self.middlewares, MethodNotAllowedFromContext)
+			let nf = NotFoundEntry{
+				handler: MethodNotAllowedFromContext
+				cachedMwLen: mwsLen
+				cachedChain: composed
+			}
+			if cache.Len() > 0 {
+				cache.Set(0, nf)
+			} else {
+				cache.Push(nf)
+			}
+			return composed
+		}
+		let nf = self.notFoundBox[0]
+		if nf.cachedMwLen != mwsLen {
+			let composed = ComposeChain(self.middlewares, nf.handler)
+			self.notFoundBox.Set(0, NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed })
+			return composed
+		}
+		nf.cachedChain
+	}
+
 	/// Computes the routing decision for `req` while the router cache lock is held.
-
-	fun ComputeDispatchPlan(self, req: http.Request, reqMethod: String) -> DispatchPlan {
-		let split = SplitPathAndQuery(req.path)
-		let cacheKey = split.0
-
+	fun ComputeDispatchPlan(
+		self,
+		cacheKey: String,
+		rawQuery: String,
+		canonical: Bool,
+		reqMethod: String,
+		slotIdx: I64,
+	) -> DispatchPlan {
 		// O(1) exact static fast-path: skips segment splitting, trie traversal, and pathCache churn.
-		if self.staticRoutes.Len() > 0 && IsCanonicalStaticPath(cacheKey) {
-			if let .Some(methodTable) = self.staticRoutes.Get(cacheKey) {
-				let staticIdx = self.LookupMethodAt(methodTable, reqMethod)
+		if canonical && self.staticRoutes.Len() > 0 {
+			if let .Some(methodSlots) = self.staticRoutes.Get(cacheKey) {
+				let staticIdx = methodSlots.LookupFast(slotIdx, reqMethod)
 				if staticIdx >= 0 {
 					return DispatchPlan{
 						normPath: cacheKey
-						rawQuery: split.1
-						paramPairs: .None
-						methodNotAllowed: false
-						allowMethods: ""
+						rawQuery: rawQuery
 						chain: self.ResolveRouteChain(staticIdx)
 					}
 				}
 			}
 		}
 
-		var entry = match self.pathCache.Get(cacheKey) {
-			.Some(cachedPath) => cachedPath
-			.None => {
-				let parsed = match NormalizeAndDecodePath(split.0) {
-					.Ok(v) => v
-					.Err(_) => {
-						return DispatchPlan{ rawQuery: split.1; badRequest: true; chain: DefaultNotFound }
-					}
-				}
-				let fresh = PathCacheEntry{
-					normPath: parsed.0
-					reqSegs: parsed.1
-					hasFirst: false
-					firstMethod: ""
-					firstMatch: CachedRouteMatch{
-						bestIdx: -1
-						methodNotAllowed: false
-						allowMethods: ""
-						paramPairs: .None
-					}
-				}
-				if self.pathCache.Len() >= MAX_PATH_CACHE {
-					ClearPathCache(self.pathCache)
-				}
-				self.pathCache.Set(cacheKey, fresh)
-				fresh
-			}
-		}
-		let matched = if entry.hasFirst && entry.firstMethod == reqMethod {
-			entry.firstMatch
-		} else {
-			var cachedExtra: ?CachedRouteMatch = .None
-			if let .Some(extra) = entry.extraMatches {
-				cachedExtra = extra.Get(reqMethod)
-			}
-			if let .Some(cachedMatch) = cachedExtra {
-				cachedMatch
+		// Path cache hit fast-path: avoids re-decoding and re-matching previously seen paths.
+		if let .Some(cachedEntry) = self.pathCache.Get(cacheKey) {
+			var entry = cachedEntry
+			let matched = if entry.hasFirst && entry.firstMethod == reqMethod {
+				entry.firstMatch
 			} else {
-				let computed = self.MatchRequest(entry.reqSegs, reqMethod)
-				if !entry.hasFirst {
-					entry.hasFirst = true
-					entry.firstMethod = reqMethod
-					entry.firstMatch = computed
-					self.pathCache.Set(cacheKey, entry)
+				var cachedExtra: ?CachedRouteMatch = .None
+				if let .Some(extra) = entry.extraMatches {
+					cachedExtra = extra.Get(reqMethod)
+				}
+				if let .Some(cachedMatch) = cachedExtra {
+					cachedMatch
 				} else {
-					var extraCount: I64 = 1
-					if let .Some(extra) = entry.extraMatches {
-						extraCount += extra.Len()
-					}
-					// Bound the per-path method cache so arbitrary method names cannot grow it without limit.
-					if extraCount < MAX_MATCHES_PER_PATH {
-						let extra = match entry.extraMatches {
-							.Some(existing) => existing
-							.None => {
-								let created: Map[String, CachedRouteMatch] = [:]
-								entry.extraMatches = .Some(created)
-								created
-							}
+					let computed = if entry.isCanonical {
+						self.MatchCanonicalPathBytes(cacheKey, slotIdx, reqMethod)
+					} else {
+						match NormalizeAndDecodeIntoScratch(cacheKey, self.scratchBytes, self.scratchStarts, self.scratchEnds) {
+							.Ok(_) => self.MatchRequestSpans(
+								self.scratchBytes.AsSlice(),
+								self.scratchStarts.AsSlice(),
+								self.scratchEnds.AsSlice(),
+								self.scratchStarts.Len(),
+								slotIdx,
+								reqMethod,
+							)
+							.Err(_) => return DispatchPlan{ rawQuery: rawQuery; badRequest: true; chain: DefaultNotFound }
 						}
-						extra.Set(reqMethod, computed)
-						self.pathCache.Set(cacheKey, entry)
 					}
+					if !entry.hasFirst {
+						entry.hasFirst = true
+						entry.firstMethod = reqMethod
+						entry.firstMatch = computed
+						self.pathCache.Set(cacheKey, entry)
+					} else {
+						var extraCount: I64 = 1
+						if let .Some(extra) = entry.extraMatches {
+							extraCount += extra.Len()
+						}
+						// Bound the per-path method cache so arbitrary method names cannot grow it without limit.
+						if extraCount < MAX_MATCHES_PER_PATH {
+							let extra = match entry.extraMatches {
+								.Some(existing) => existing
+								.None => {
+									let created: Map[String, CachedRouteMatch] = [:]
+									entry.extraMatches = .Some(created)
+									created
+								}
+							}
+							extra.Set(reqMethod, computed)
+							self.pathCache.Set(cacheKey, entry)
+						}
+					}
+					computed
 				}
-				computed
+			}
+			let chain = if matched.bestIdx >= 0 {
+				self.ResolveRouteChain(matched.bestIdx)
+			} else {
+				self.ResolveNotAllowedOrNotFoundChain(matched.methodNotAllowed)
+			}
+			return DispatchPlan{
+				normPath: entry.normPath
+				rawQuery: rawQuery
+				paramCount: matched.paramCount
+				param0Name: matched.param0Name
+				param0Val: matched.param0Val
+				param1Name: matched.param1Name
+				param1Val: matched.param1Val
+				paramPairs: matched.paramPairs
+				methodNotAllowed: matched.methodNotAllowed
+				allowMethods: matched.allowMethods
+				chain: chain
 			}
 		}
 
-		let mwsLen = self.middlewares.Len()
-		let bestIdx = matched.bestIdx
-		let methodNotAllowed = matched.methodNotAllowed
-		let allowMethods = matched.allowMethods
-
-		// Cache the router-level middleware chain per route / not-found entry; invalidated when
-		// the middleware count changes or the route entry is replaced (UpsertRoute / Mount / Group).
-		let chain = if bestIdx >= 0 {
-			self.ResolveRouteChain(bestIdx)
-		} else if methodNotAllowed {
-			let cache = self.notAllowedCache
-			if cache.Len() > 0 && cache[0].cachedMwLen == mwsLen {
-				cache[0].cachedChain
-			} else {
-				let composed = ComposeChain(self.middlewares, MethodNotAllowedFromContext)
-				let nf = NotFoundEntry{
-					handler: MethodNotAllowedFromContext
-					cachedMwLen: mwsLen
-					cachedChain: composed
-				}
-				if cache.Len() > 0 {
-					cache.Set(0, nf)
-				} else {
-					cache.Push(nf)
-				}
-				composed
-			}
+		// Cold path: zero-alloc Slice[U8] match on canonical paths, pre-sized scratch decode on
+		// percent-encoded or non-canonical paths (zero `List[String]` segment allocations!).
+		let .(normPath, computed) = if canonical {
+			.(cacheKey, self.MatchCanonicalPathBytes(cacheKey, slotIdx, reqMethod))
 		} else {
-			let nf = self.notFoundBox[0]
-			if nf.cachedMwLen != mwsLen {
-				let composed = ComposeChain(self.middlewares, nf.handler)
-				self.notFoundBox.Set(
-					0,
-					NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed },
-				)
-				composed
-			} else {
-				nf.cachedChain
+			let np = match NormalizeAndDecodeIntoScratch(cacheKey, self.scratchBytes, self.scratchStarts, self.scratchEnds) {
+				.Ok(v) => v
+				.Err(_) => {
+					return DispatchPlan{ rawQuery: rawQuery; badRequest: true; chain: DefaultNotFound }
+				}
 			}
+			let m = self.MatchRequestSpans(
+				self.scratchBytes.AsSlice(),
+				self.scratchStarts.AsSlice(),
+				self.scratchEnds.AsSlice(),
+				self.scratchStarts.Len(),
+				slotIdx,
+				reqMethod,
+			)
+			.(np, m)
 		}
 
+		if self.pathCache.Len() >= MAX_PATH_CACHE {
+			ClearPathCache(self.pathCache)
+		}
+		self.pathCache.Set(cacheKey, PathCacheEntry{
+			normPath: normPath
+			isCanonical: canonical
+			hasFirst: true
+			firstMethod: reqMethod
+			firstMatch: computed
+		})
+
+		let chain = if computed.bestIdx >= 0 {
+			self.ResolveRouteChain(computed.bestIdx)
+		} else {
+			self.ResolveNotAllowedOrNotFoundChain(computed.methodNotAllowed)
+		}
 		DispatchPlan{
-			normPath: entry.normPath
-			rawQuery: split.1
-			paramPairs: matched.paramPairs
-			methodNotAllowed: methodNotAllowed
-			allowMethods: allowMethods
+			normPath: normPath
+			rawQuery: rawQuery
+			paramCount: computed.paramCount
+			param0Name: computed.param0Name
+			param0Val: computed.param0Val
+			param1Name: computed.param1Name
+			param1Val: computed.param1Val
+			paramPairs: computed.paramPairs
+			methodNotAllowed: computed.methodNotAllowed
+			allowMethods: computed.allowMethods
 			chain: chain
 		}
 	}
 
 	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
-
 	pub fun Dispatch(self, req: http.Request) -> http.Response {
 		let reqMethod = NormalizeMethod(req.method)
-		let planBox = box DispatchPlanBox{
-			val: DispatchPlan{ chain: DefaultNotFound }
-			panicked: false
-			panicMsg: ""
-		}
+		let slotIdx = MethodSlotIndex(reqMethod)
+		let .(cacheKey, rawQuery) = SplitPathAndQuery(req.path)
+		let canonical = IsCanonicalStaticPath(cacheKey)
 		// Cache reads/writes are serialized because `std.http.Serve` dispatches each connection
-		// on its own spawned task; user handlers run outside the lock.
-		self.cacheMu.With { _ =>
-			match recover {
-				// `Mutex.With` does not unlock on panic unwind, so catch any unexpected panic
-				// while holding the lock and rethrow it after the lock is released.
-				planBox.val = self.ComputeDispatchPlan(req, reqMethod)
-			} {
-				.Ok(_) => {
-					planBox.panicked = false
-				}
-				.Err(msg) => {
-					planBox.panicked = true
-					planBox.panicMsg = msg
-				}
+		// on its own spawned task; user handlers run outside the lock. Catch unexpected panics
+		// inside the lock so `Mutex.With` releases cleanly before rethrowing (0 heap box alloc!).
+		let planRes: DispatchPlan ! String = self.cacheMu.With { _ =>
+			recover {
+				self.ComputeDispatchPlan(cacheKey, rawQuery, canonical, reqMethod, slotIdx)
 			}
 		}
-		if planBox.panicked {
-			panic planBox.panicMsg
+		let plan = match planRes {
+			.Ok(p) => p
+			.Err(msg) => panic msg
 		}
-		let plan = planBox.val
 		var resp = if plan.badRequest {
 			BadRequestResponse()
 		} else {
-			let params: Map[String, String] = match plan.paramPairs {
-				.Some(pairs) => BuildParamsFromPairs(pairs)
-				.None => [:]
-			}
+			let params = BuildParamsFromPlan(plan)
 			var ctx = BuildContext(req, plan.normPath, plan.rawQuery, params)
 			if plan.methodNotAllowed {
 				ctx.internalAllow = plan.allowMethods
 			}
 			plan.chain(ctx)
 		}
-		if reqMethod == "HEAD" {
+		if slotIdx == 5 {
 			resp = FinalizeHeadResponse(resp)
 		}
 		resp

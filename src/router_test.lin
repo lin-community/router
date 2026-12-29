@@ -1297,3 +1297,61 @@ fun TestServerServeUntilGracefulShutdownLoopback(t: ^testing.Test) {
 	_ = t.AssertOk(res)
 	t.Assert(elapsedNs < 500 * 1000 * 1000, "ServeUntil shutdown exceeded 500ms")
 }
+
+@Test
+fun TestSliceTrieDeepPathOverflowCustomMethodsAndZeroAllocQueryHeader(t: ^testing.Test) {
+	var r = Router.New()
+	// Register 20 sibling static routes in unsorted order to exercise binary-search edge lookup (>8).
+	var i: I64 = 19
+	for i >= 0 {
+		let idx = i
+		r.Get("/fanout/seg-" + i.ToString() + "/:a/:b/:c", (ctx: Context) => {
+			http.Response.Ok(idx.ToString() + ":" + ctx.Param("a") + "," + ctx.Param("b") + "," + ctx.Param("c"))
+		})
+		i -= 1
+	}
+	// Custom HTTP verbs alongside standard verbs verify sorted Allow formatting.
+	r.Handle("MKCOL", "/dav/:item", (ctx: Context) => http.Response.Ok("mkcol:" + ctx.Param("item")))
+	r.Handle("PROPFIND", "/dav/:item", (ctx: Context) => http.Response.Ok("prop:" + ctx.Param("item")))
+	r.Get("/dav/:item", (ctx: Context) => http.Response.Ok("get:" + ctx.Param("item")))
+	r.Put("/dav/:item", (ctx: Context) => http.Response.Ok("put:" + ctx.Param("item")))
+
+	// Deep >32-segment canonical path exercises scratchStarts/scratchEnds overflow fallback.
+	let deepPat = StringBuilder.New()
+	let deepReq = StringBuilder.New()
+	var d: I64 = 0
+	for d < 35 {
+		deepPat.Append("/s")
+		deepPat.AppendI64(d)
+		deepReq.Append("/s")
+		deepReq.AppendI64(d)
+		d += 1
+	}
+	deepPat.Append("/:leaf")
+	deepReq.Append("/deep-ok")
+	r.Get(deepPat.Build(), (ctx: Context) => http.Response.Ok("leaf=" + ctx.Param("leaf")))
+
+	t.Equal(r.Dispatch(MakeReq("GET", "/fanout/seg-0/x/y/z")).body, "0:x,y,z")
+	t.Equal(r.Dispatch(MakeReq("GET", "/fanout/seg-13/u/v/w")).body, "13:u,v,w")
+	t.Equal(r.Dispatch(MakeReq("GET", "/fanout/seg-19/1/2/3")).body, "19:1,2,3")
+	t.Equal(r.Dispatch(MakeReq("GET", deepReq.Build())).body, "leaf=deep-ok")
+
+	t.Equal(r.Dispatch(MakeReq("MKCOL", "/dav/doc")).body, "mkcol:doc")
+	t.Equal(r.Dispatch(MakeReq("PROPFIND", "/dav/doc")).body, "prop:doc")
+	let r405 = r.Dispatch(MakeReq("DELETE", "/dav/doc"))
+	t.Equal(r405.status, 405)
+	t.Equal(r405.headers.GetOr("Allow", ""), "GET, MKCOL, PROPFIND, PUT")
+
+	// Zero-alloc query & trimmed CI header lookup edge cases.
+	let ctx = Context.New(MakeReqWithHeaders("GET", "/x?%6b%65%79=a+b%20c&flag&empty=&dup=1&dup=2", [" X-Custom-Hdr ": "trimmed-ok"], ""))
+	t.Equal(ctx.Header("x-custom-hdr"), "trimmed-ok")
+	t.Assert(ctx.HasHeader("  X-CUSTOM-HDR  "))
+	t.Equal(ctx.QueryParam("key"), "a b c")
+	t.Assert(ctx.HasQuery("flag"))
+	t.Equal(ctx.QueryParam("flag"), "")
+	t.Equal(ctx.QueryParam("empty"), "")
+	let dups = ctx.QueryAll("dup")
+	t.Equal(dups.Len(), 2)
+	t.Equal(dups[0], "1")
+	t.Equal(dups[1], "2")
+}
