@@ -10,7 +10,7 @@
 - **丰富的请求 `Context`**：在 `http.Request` 之上提供便捷的 `Param` / `ParamOr`、已解码的 `QueryParam` / `QueryParamOr` / `QueryAll` 以及 ASCII 大小写不敏感的 `Header` / `HeaderOr` 查找。
 - **完整的 HTTP 方法支持**：支持 `Get`、`Post`、`Put`、`Delete`、`Patch`、`Head`、`Options`、`Any` 与 `Handle`，支持 `HEAD` 自动回退至匹配的 `GET` 路由、符合 RFC 规范的 `405 Method Not Allowed` 响应（含排序后的 `Allow` 请求头）以及可自定义的 `SetNotFound`。
 - **可组合中间件与路由分组**：全局 `Use`、带作用域的 `WithPrefix` 与 `WithMiddleware` 视图、独立子路由 `Mount`，以及内置的 `CorsMiddleware`、`ApplyCorsHeaders`、`CorsResponse`、`StaticHeaders` 与 `RecoverMiddleware`。
-- **内存与网络分发**：零套接字 `Dispatch(req)` 用于快速单元测试，同时提供封装 `std.http` `Server` API（`http.ServerConfig`）的 `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)`。
+- **内存与网络分发**：零套接字 `Dispatch(req)` 用于快速单元测试，同时提供封装 `std.http` `Server` API（`http.ServerConfig`）的 `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)`，并提供可选的 `SmartHttpRouterAdapter`（`smart-http ^0.1.0`），将 `Router` 桥接至 `smart_http.HttpHandler` / `SmartHttpServer`（默认 `maxKeepAliveRequests = 0` 无限 keep-alive、RFC 9112 走私防御与零泄漏 `RequestCtxPool`）。
 
 ## 安装
 
@@ -61,6 +61,10 @@ pub fun Main() -> I64 {
 		let page = ctx.QueryParamOr("page", "1")
 		http.Response.Json("{\"id\":\"" + id + "\",\"page\":\"" + page + "\"}")
 	})
+
+	// 也可选用 smart-http ^0.1.0 适配器（无限 keep-alive、RFC 9112 走私防御、池化 RequestCtx 零化）：
+	// var smartSrv = r.SmartHttpAdapter().ListenAndStart("127.0.0.1", 8080u16)
+	// defer { smartSrv.Shutdown() }
 
 	// 在 127.0.0.1:8080 绑定 std.http 服务器（或通过 r.Dispatch(req) 进行内存测试）
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)

@@ -1,0 +1,129 @@
+//! Opt-in `smart-http ^0.1.0` adapter bridging `router.Router` onto `smart_http.HttpHandler`
+//! and `smart_http.SmartHttpServer` (unlimited keep-alive by default, RFC 9112 smuggling defense,
+//! and pooled `RequestCtx` zeroization).
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_http
+import std.http
+
+/// Converts a pooled `smart_http.RequestCtx` into a `std.http.Request` for `Router.Dispatch`.
+pub fun SmartCtxToStdRequest(ctx: smart_http.RequestCtx) -> http.Request {
+	let target = if ctx.RawTarget().Len() > 0 {
+		ctx.RawTarget()
+	} else if ctx.RawQuery().Len() > 0 {
+		ctx.Path() + "?" + ctx.RawQuery()
+	} else if ctx.Path().Len() > 0 {
+		ctx.Path()
+	} else {
+		"/"
+	}
+	let headers: Map[String, String] = [:]
+	let hdrs = ctx.Headers()
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		let h = hdrs[i]
+		match LookupHeaderCI(headers, h.name) {
+			.Some(existing) => {
+				let sep = if AsciiEqualFold(h.name, "cookie") {
+					"; "
+				} else {
+					", "
+				}
+				SetHeaderCI(headers, h.name, existing + sep + h.value)
+			}
+			.None => {
+				headers.Set(h.name, h.value)
+			}
+		}
+		i += 1
+	}
+	http.Request{
+		method: ctx.Method().AsStr()
+		path: target
+		headers: headers
+		body: ctx.BodyString()
+	}
+}
+
+/// Writes a `std.http.Response` produced by `Router.Dispatch` onto `ctx`.
+pub fun WriteStdResponseToSmartCtx(resp: http.Response, var ctx: smart_http.RequestCtx) {
+	ctx.SetStatus(resp.status)
+	for k, v in resp.headers {
+		ctx.SetHeader(k, v)
+	}
+	if resp.body.Len() > 0 {
+		ctx.WriteString(resp.body)
+	}
+}
+
+/// Opt-in adapter exposing `router.Router` as a `smart_http.HttpHandler` and `SmartHttpServer` host.
+///
+/// Defaults to `smart_http.HttpServerConfig.Default()` (`maxKeepAliveRequests = 0`, strict
+/// RFC 9112 smuggling defense, and pooled `RequestCtx` zeroization between requests).
+pub struct SmartHttpRouterAdapter {
+	router: Router
+	cfg: smart_http.HttpServerConfig
+}
+
+def SmartHttpRouterAdapter {
+	/// Wraps `router` with default `smart-http` server configuration (`maxKeepAliveRequests = 0`).
+	pub fun New(router: Router) -> SmartHttpRouterAdapter {
+		SmartHttpRouterAdapter{ router: router; cfg: smart_http.HttpServerConfig.Default() }
+	}
+
+	/// Wraps `router` with an explicit `smart_http.HttpServerConfig`.
+	pub fun WithConfig(router: Router, cfg: smart_http.HttpServerConfig) -> SmartHttpRouterAdapter {
+		SmartHttpRouterAdapter{ router: router; cfg: cfg }
+	}
+
+	/// Returns the underlying `Router`.
+	pub fun Router(self) -> Router {
+		self.router
+	}
+
+	/// Returns the active `smart_http.HttpServerConfig`.
+	pub fun Config(self) -> smart_http.HttpServerConfig {
+		self.cfg
+	}
+
+	/// Returns a `smart_http.HttpHandlerFn` closure backed by this adapter.
+	pub fun AsHandler(self) -> smart_http.HttpHandlerFn {
+		let adapter = self
+		(var ctx: smart_http.RequestCtx) => adapter.ServeHttp(var ctx)
+	}
+
+	/// Builds an unstarted `smart_http.SmartHttpServer` configured with this adapter.
+	pub fun BuildServer(self) -> smart_http.SmartHttpServer {
+		smart_http.SmartHttpServer.New(self.cfg, self.AsHandler())
+	}
+
+	/// Binds and starts a `smart_http.SmartHttpServer` on `host:port` (pass `0u16` for ephemeral port).
+	pub fun ListenAndStart(self, host: String, port: U16) -> smart_http.SmartHttpServer ! smart_http.HttpError {
+		var srv = self.BuildServer()
+		try srv.Listen(host, port)
+		try srv.Start()
+		.Ok(srv)
+	}
+}
+
+def SmartHttpRouterAdapter: smart_http.HttpHandler {
+	/// Dispatches one pooled `smart_http.RequestCtx` through the wrapped `Router`.
+	pub fun ServeHttp(self, var ctx: smart_http.RequestCtx) {
+		let req = SmartCtxToStdRequest(ctx)
+		let resp = self.router.Dispatch(req)
+		WriteStdResponseToSmartCtx(resp, var ctx)
+	}
+}
+
+def Router {
+	/// Returns an opt-in `SmartHttpRouterAdapter` backed by this `Router` with default config.
+	pub fun SmartHttpAdapter(self) -> SmartHttpRouterAdapter {
+		SmartHttpRouterAdapter.New(self)
+	}
+
+	/// Returns an opt-in `SmartHttpRouterAdapter` backed by this `Router` with explicit config.
+	pub fun SmartHttpAdapterWith(self, cfg: smart_http.HttpServerConfig) -> SmartHttpRouterAdapter {
+		SmartHttpRouterAdapter.WithConfig(self, cfg)
+	}
+}

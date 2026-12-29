@@ -8,3 +8,4 @@ description_zh = "面向 Lin std.http 的零依赖 HTTP 路由器与中间件库
 license = "Apache-2.0"
 
 [dependencies]
+smart_http = { pkg = "lin-community/smart-http", version = "^0.1.0" }
