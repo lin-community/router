@@ -1,16 +1,16 @@
 # router
 
-[English](README.md) | **简体中文**
+[English](README.md) | 简体中文
 
 面向 [Lin](https://github.com/linlang-dev/lin) 编程语言 `std.http` 的轻量级、零依赖 HTTP 路由器与中间件链。
 
 ## 功能特性
 
-- **优先级路由匹配**：与注册顺序无关的确定性路径段优先级（`static` > `:param` > `*wildcard`），并自动进行路径规范化（`CleanPath`）与 `?query` 拆分。
+- **优先级路由匹配**：与注册顺序无关的确定性路径段优先级（`static` > `:param` > `*wildcard`），内置 `@NoGC` ASCII 辅助函数、HTTP 方法快路径、自动路径规范化（`CleanPath`）与单遍 `?query` 拆分（`SplitPathAndQuery`）。
 - **丰富的请求 `Context`**：在 `http.Request` 之上提供便捷的 `Param` / `ParamOr`、已解码的 `QueryParam` / `QueryParamOr` / `QueryAll` 以及 ASCII 大小写不敏感的 `Header` / `HeaderOr` 查找。
 - **完整的 HTTP 方法支持**：支持 `Get`、`Post`、`Put`、`Delete`、`Patch`、`Head`、`Options`、`Any` 与 `Handle`，支持 `HEAD` 自动回退至匹配的 `GET` 路由、符合 RFC 规范的 `405 Method Not Allowed` 响应（含排序后的 `Allow` 请求头）以及可自定义的 `SetNotFound`。
 - **可组合中间件与路由分组**：全局 `Use`、带作用域的 `WithPrefix` 与 `WithMiddleware` 视图、独立子路由 `Mount`，以及内置的 `CorsMiddleware`、`ApplyCorsHeaders`、`CorsResponse`、`StaticHeaders` 与 `RecoverMiddleware`。
-- **内存与网络分发**：零套接字 `Dispatch(req)` 用于快速单元测试，同时提供封装 `std.http` `Server` API 的 `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)`。
+- **内存与网络分发**：零套接字 `Dispatch(req)` 用于快速单元测试，同时提供封装 `std.http` `Server` API（`http.ServerConfig`）的 `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)`。
 
 ## 安装
 
@@ -18,8 +18,10 @@
 
 ```toml
 [dependencies]
-"lin-community/router" = "*"
+"lin-community/router" = "0.1.11"
 ```
+
+要求 Lin `>=0.22.0`。
 
 ```bash
 lin fetch
@@ -62,7 +64,7 @@ pub fun Main() -> I64 {
 
 	// 在 127.0.0.1:8080 绑定 std.http 服务器（或通过 r.Dispatch(req) 进行内存测试）
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)
-	var srv = match r.Bind(addr, http.ServerOptions{}) {
+	var srv = match r.Bind(addr, http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(err) => {
 			Println("bind error: " + err.ToString())

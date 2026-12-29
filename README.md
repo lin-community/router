@@ -1,21 +1,25 @@
 # router
 
+English | [简体中文](README.zh-CN.md)
+
 Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **Priority Route Matching**: Deterministic segment precedence (`static` > `:param` > `*wildcard`) independent of route registration order, plus automatic path normalization (`CleanPath`) and `?query` splitting.
+- **Priority Route Matching**: Deterministic segment precedence (`static` > `:param` > `*wildcard`) independent of route registration order, `@NoGC` ASCII helpers, method fast path, automatic path normalization (`CleanPath`), and single-pass `?query` splitting (`SplitPathAndQuery`).
 - **Rich Request `Context`**: Convenient `Param` / `ParamOr`, decoded `QueryParam` / `QueryParamOr` / `QueryAll`, and ASCII case-insensitive `Header` / `HeaderOr` lookups over `http.Request`.
 - **Full HTTP Method Support**: `Get`, `Post`, `Put`, `Delete`, `Patch`, `Head`, `Options`, `Any`, and `Handle`, with automatic `HEAD` fallback to matching `GET` routes, RFC-compliant `405 Method Not Allowed` responses with sorted `Allow` headers, and customizable `SetNotFound`.
 - **Composable Middlewares & Route Grouping**: Global `Use`, scoped `WithPrefix` and `WithMiddleware` views, standalone sub-router `Mount`, and built-in `CorsMiddleware`, `ApplyCorsHeaders`, `CorsResponse`, `StaticHeaders`, and `RecoverMiddleware`.
-- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)` wrappers around the `std.http` v2 `Server` API.
+- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)` wrappers around the `std.http` `Server` API (`http.ServerConfig`).
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/router" = "0.1.8"
+"lin-community/router" = "0.1.11"
 ```
+
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch
@@ -56,9 +60,9 @@ pub fun Main() -> I64 {
 		http.Response.Json("{\"id\":\"" + id + "\",\"page\":\"" + page + "\"}")
 	})
 
-	// Bind a std.http v2 server on 127.0.0.1:8080 (or test in-memory via r.Dispatch(req))
+	// Bind a std.http server on 127.0.0.1:8080 (or test in-memory via r.Dispatch(req))
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)
-	var srv = match r.Bind(addr, http.ServerOptions{}) {
+	var srv = match r.Bind(addr, http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(err) => {
 			Println("bind error: " + err.ToString())
