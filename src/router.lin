@@ -13,13 +13,13 @@ pub struct Router {
 	isGroup: Bool
 	// Precompiled segment trie + O(1) exact static table shared by all scoped views of this router.
 	// Node 0 is the root; the parallel lists grow in lockstep under `cacheMu`.
-	staticRoutes: Map[String, Map[String, I64]]
+	staticRoutes: Map[String, Map[String, I64]] = [:]
 	trieStatic: List[Map[String, I64]]
 	trieParam: List[I64]
-	trieParamNames: List[Map[String, String]]
+	trieParamNames: List[Map[String, String]] = []
 	trieTerminal: List[Map[String, I64]]
 	trieWild: List[Map[String, I64]]
-	trieWildNames: List[Map[String, String]]
+	trieWildNames: List[Map[String, String]] = []
 	notAllowedCache: List[NotFoundEntry] = []
 	pathCache: Map[String, PathCacheEntry] = [:]
 	cacheMu: Mutex[Bool]
