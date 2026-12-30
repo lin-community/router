@@ -78,6 +78,7 @@ fun PathUnescapeStrict(s: String) -> String ! String {
 	let n = s.Len()
 	var hasPct = false
 	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed` and loop guard `i < n == s.Len()` bounds reads to `[0, n)`.
 		unsafe {
 			let sp = s.AsPtr()
 			var i = 0
@@ -376,6 +377,7 @@ fun IsCanonicalStaticPath(rawPath: String) -> Bool {
 	}
 	var segStart: I64 = 1
 	fixed (rawPath) {
+		// SAFETY: `rawPath` is pinned by `fixed`; `i` runs `1..n-1` and `segStart <= i`, so all reads stay in `[0, n)`.
 		unsafe {
 			let sp = rawPath.AsPtr()
 			var i: I64 = 1

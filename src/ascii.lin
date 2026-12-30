@@ -18,6 +18,7 @@ fun HexVal(b: U8) -> I64 {
 fun IndexOfByte(s: String, target: U8) -> I64 {
 	let n = s.Len()
 	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed` and loop guard `i < n == s.Len()` bounds reads to `[0, n)`.
 		unsafe {
 			let sp = s.AsPtr()
 			var i = 0
@@ -121,6 +122,7 @@ fun AsciiEqualFold(a: String, b: String) -> Bool {
 	}
 	fixed (a) {
 		fixed (b) {
+			// SAFETY: `a` and `b` are pinned by `fixed`, `a.Len() == b.Len() == n`, and loop guard `i < n` bounds reads to `[0, n)`.
 			unsafe {
 				let ap = a.AsPtr()
 				let bp = b.AsPtr()
@@ -362,6 +364,7 @@ fun CountByte(s: String, target: U8) -> I64 {
 	var count: I64 = 0
 	let n = s.Len()
 	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed` and loop guard `i < n == s.Len()` bounds reads to `[0, n)`.
 		unsafe {
 			let sp = s.AsPtr()
 			var i = 0
@@ -381,6 +384,7 @@ fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
 	var qIdx: I64 = -1
 	var endIdx: I64 = n
 	fixed (rawTarget) {
+		// SAFETY: `rawTarget` is pinned by `fixed` and loop guard `i < n == rawTarget.Len()` bounds reads to `[0, n)`.
 		unsafe {
 			let sp = rawTarget.AsPtr()
 			var i = 0
