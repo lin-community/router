@@ -10,7 +10,7 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in 
 - **Rich Request `Context`**: Convenient `Param` / `ParamOr`, decoded `QueryParam` / `QueryParamOr` / `QueryAll`, and ASCII case-insensitive `Header` / `HeaderOr` lookups over `http.Request`.
 - **Full HTTP Method Support**: `Get`, `Post`, `Put`, `Delete`, `Patch`, `Head`, `Options`, `Any`, and `Handle`, with automatic `HEAD` fallback to matching `GET` routes, RFC-compliant `405 Method Not Allowed` responses with sorted `Allow` headers, and customizable `SetNotFound`.
 - **Composable Middlewares & Route Grouping**: Global `Use`, scoped `WithPrefix` and `WithMiddleware` views, standalone sub-router `Mount`, and built-in `CorsMiddleware`, `ApplyCorsHeaders`, `CorsResponse`, `StaticHeaders`, and `RecoverMiddleware`.
-- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)` wrappers around the `std.http` `Server` API (`http.ServerConfig`), plus an opt-in `SmartHttpRouterAdapter` (`smart-http ^0.1.0`) bridging `Router` onto `smart_http.HttpHandler` / `SmartHttpServer` (`maxKeepAliveRequests = 0`, RFC 9112 smuggling defense, zero-leak `RequestCtxPool`).
+- **In-Memory & Network Dispatch**: Zero-socket `Dispatch(req)` for fast unit testing alongside `Bind(addr, opts)` / `Serve(host, port)` / `ServeOne(addr, opts)` wrappers around the `std.http` `Server` API (`http.ServerConfig`).
 
 ## Installation
 
@@ -59,10 +59,6 @@ pub fun Main() -> I64 {
 		let page = ctx.QueryParamOr("page", "1")
 		http.Response.Json("{\"id\":\"" + id + "\",\"page\":\"" + page + "\"}")
 	})
-
-	// Or opt in to the smart-http ^0.1.0 server adapter (unlimited keep-alive, RFC 9112 guards, pooled RequestCtx zeroization):
-	// var smartSrv = r.SmartHttpAdapter().ListenAndStart("127.0.0.1", 8080u16)
-	// defer { smartSrv.Shutdown() }
 
 	// Bind a std.http server on 127.0.0.1:8080 (or test in-memory via r.Dispatch(req))
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)
