@@ -1,0 +1,212 @@
+// Request dispatch pipeline, middleware chain caching, and path-cache lookup.
+
+import std.http
+
+def Router {
+	@Inline
+	fun ResolveRouteChain(self, bestIdx: I64) -> Handler {
+		let mwsLen = self.middlewares.Len()
+		if self.routeCachedMwLen[bestIdx] == mwsLen {
+			return self.routeCachedChain[bestIdx]
+		}
+		let composed = ComposeChain(self.middlewares, self.routes[bestIdx].chain)
+		self.routeCachedMwLen.Set(bestIdx, mwsLen)
+		self.routeCachedChain.Set(bestIdx, composed)
+		composed
+	}
+
+	@Cold
+	fun ResolveNotAllowedOrNotFoundChain(self, methodNotAllowed: Bool) -> Handler {
+		let mwsLen = self.middlewares.Len()
+		if methodNotAllowed {
+			let cache = self.notAllowedCache
+			if cache.Len() > 0 && cache[0].cachedMwLen == mwsLen {
+				return cache[0].cachedChain
+			}
+			let composed = ComposeChain(self.middlewares, MethodNotAllowedFromContext)
+			let nf = NotFoundEntry{
+				handler: MethodNotAllowedFromContext
+				cachedMwLen: mwsLen
+				cachedChain: composed
+			}
+			if cache.Len() > 0 {
+				cache.Set(0, nf)
+			} else {
+				cache.Push(nf)
+			}
+			return composed
+		}
+		let nf = self.notFoundBox[0]
+		if nf.cachedMwLen != mwsLen {
+			let composed = ComposeChain(self.middlewares, nf.handler)
+			self.notFoundBox.Set(0, NotFoundEntry{ handler: nf.handler; cachedMwLen: mwsLen; cachedChain: composed })
+			return composed
+		}
+		nf.cachedChain
+	}
+
+	/// Computes the routing decision for `req` while the router cache lock is held.
+	fun ComputeDispatchPlan(self, cacheKey: String, canonical: Bool, reqMethod: String, slotIdx: I64) -> DispatchPlan {
+		// O(1) exact static fast-path gated by 4-word Bloom pre-filter (skips hash lookup on dynamic paths).
+		if canonical && MayMatchStatic(self.staticFilter, cacheKey) {
+			if let .Some(methodSlots) = self.staticRoutes.Get(cacheKey) {
+				let staticIdx = methodSlots.LookupFast(slotIdx, reqMethod)
+				if staticIdx >= 0 {
+					return DispatchPlan{ normPath: cacheKey; chain: self.ResolveRouteChain(staticIdx) }
+				}
+			}
+		}
+
+		// Path cache hit fast-path: avoids re-decoding and re-matching previously seen paths.
+		if let .Some(cachedEntry) = self.pathCache.Get(cacheKey) {
+			var entry = cachedEntry
+			let matched = if entry.hasFirst && entry.firstMethod == reqMethod {
+				entry.firstMatch
+			} else {
+				var cachedExtra: ?CachedRouteMatch = .None
+				if let .Some(extra) = entry.extraMatches {
+					cachedExtra = extra.Get(reqMethod)
+				}
+				if let .Some(cachedMatch) = cachedExtra {
+					cachedMatch
+				} else {
+					let computed = if entry.isCanonical {
+						self.MatchCanonicalPathBytes(cacheKey, slotIdx, reqMethod)
+					} else {
+						match NormalizeAndDecodeIntoScratch(cacheKey, self.scratchBytes, self.scratchStarts, self.scratchEnds) {
+							.Ok(_) => self.MatchRequestSpans(
+								.None,
+								self.scratchBytes.AsSlice(),
+								self.scratchStarts.AsSlice(),
+								self.scratchEnds.AsSlice(),
+								self.scratchStarts.Len(),
+								slotIdx,
+								reqMethod,
+							)
+							.Err(_) => return DispatchPlan{ badRequest: true; chain: DefaultNotFound }
+						}
+					}
+					if !entry.hasFirst {
+						entry.hasFirst = true
+						entry.firstMethod = reqMethod
+						entry.firstMatch = computed
+						self.pathCache.Set(cacheKey, entry)
+					} else {
+						var extraCount: I64 = 1
+						if let .Some(extra) = entry.extraMatches {
+							extraCount += extra.Len()
+						}
+						// Bound the per-path method cache so arbitrary method names cannot grow it without limit.
+						if extraCount < MAX_MATCHES_PER_PATH {
+							let extra = match entry.extraMatches {
+								.Some(existing) => existing
+								.None => {
+									let created: Map[String, CachedRouteMatch] = [:]
+									entry.extraMatches = .Some(created)
+									created
+								}
+							}
+							extra.Set(reqMethod, computed)
+							self.pathCache.Set(cacheKey, entry)
+						}
+					}
+					computed
+				}
+			}
+			let chain = if matched.bestIdx >= 0 {
+				self.ResolveRouteChain(matched.bestIdx)
+			} else {
+				self.ResolveNotAllowedOrNotFoundChain(matched.methodNotAllowed)
+			}
+			return DispatchPlan{
+				normPath: entry.normPath
+				paramCount: matched.paramCount
+				param0Name: matched.param0Name
+				param0Val: matched.param0Val
+				param1Name: matched.param1Name
+				param1Val: matched.param1Val
+				paramPairs: matched.paramPairs
+				methodNotAllowed: matched.methodNotAllowed
+				allowMethods: matched.allowMethods
+				chain: chain
+			}
+		}
+
+		// Cold path: zero-alloc Slice[U8] match on canonical paths, pre-sized scratch decode on
+		// percent-encoded or non-canonical paths (zero `List[String]` segment allocations!).
+		let .(normPath, computed) = if canonical {
+			.(cacheKey, self.MatchCanonicalPathBytes(cacheKey, slotIdx, reqMethod))
+		} else {
+			let np = match NormalizeAndDecodeIntoScratch(cacheKey, self.scratchBytes, self.scratchStarts, self.scratchEnds) {
+				.Ok(v) => v
+				.Err(_) => {
+					return DispatchPlan{ badRequest: true; chain: DefaultNotFound }
+				}
+			}
+			let m = self.MatchRequestSpans(
+				.None,
+				self.scratchBytes.AsSlice(),
+				self.scratchStarts.AsSlice(),
+				self.scratchEnds.AsSlice(),
+				self.scratchStarts.Len(),
+				slotIdx,
+				reqMethod,
+			)
+			.(np, m)
+		}
+
+		if self.pathCache.Len() >= MAX_PATH_CACHE {
+			ClearPathCache(self.pathCache)
+		}
+		self.pathCache.Set(cacheKey, PathCacheEntry{
+			normPath: normPath
+			isCanonical: canonical
+			hasFirst: true
+			firstMethod: reqMethod
+			firstMatch: computed
+		})
+
+		let chain = if computed.bestIdx >= 0 {
+			self.ResolveRouteChain(computed.bestIdx)
+		} else {
+			self.ResolveNotAllowedOrNotFoundChain(computed.methodNotAllowed)
+		}
+		DispatchPlan{
+			normPath: normPath
+			paramCount: computed.paramCount
+			param0Name: computed.param0Name
+			param0Val: computed.param0Val
+			param1Name: computed.param1Name
+			param1Val: computed.param1Val
+			paramPairs: computed.paramPairs
+			methodNotAllowed: computed.methodNotAllowed
+			allowMethods: computed.allowMethods
+			chain: chain
+		}
+	}
+
+	/// Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+	pub fun Dispatch(self, req: http.Request) -> http.Response {
+		let .(reqMethod, slotIdx) = NormalizeMethodAndSlot(req.method)
+		let .(cacheKey, rawQuery, canonical) = SplitPathQueryAndCanonical(req.path)
+		// Cache reads/writes are serialized because `std.http.Serve` dispatches each connection
+		// on its own spawned task; user handlers run outside the lock.
+		let plan: DispatchPlan = self.cacheMu.With { _ =>
+			self.ComputeDispatchPlan(cacheKey, canonical, reqMethod, slotIdx)
+		}
+		var resp = if plan.badRequest {
+			BadRequestResponse()
+		} else {
+			let params = BuildParamsFromPlan(plan)
+			var ctx = BuildContext(req, plan.normPath, rawQuery, params)
+			if plan.methodNotAllowed {
+				ctx.internalAllow = plan.allowMethods
+			}
+			plan.chain(ctx)
+		}
+		if slotIdx == 5 {
+			resp = FinalizeHeadResponse(resp)
+		}
+		resp
+	}
+}

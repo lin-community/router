@@ -1,0 +1,106 @@
+// Route pattern segment types, validation, parsing, and parameter slot extraction.
+
+const SEG_WILDCARD: I64 = 1
+const SEG_PARAM: I64 = 2
+const SEG_STATIC: I64 = 3
+
+struct PatSeg {
+	kind: I64
+	text: String
+}
+
+struct ParamSlot {
+	segIdx: I64
+	name: String
+}
+
+struct ParamPair {
+	name: String
+	value: String
+}
+
+fun SplitSegments(normPath: String) -> List[String] {
+	let out: List[String] = List[String].WithCapacity(CountByte(normPath, b'/') + 1)
+	var i = 0
+	let n = normPath.Len()
+	for i < n {
+		for i < n && normPath.ByteAt(i) == b'/' {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		var j = i
+		for j < n && normPath.ByteAt(j) != b'/' {
+			j += 1
+		}
+		out.Push(normPath[i..j])
+		i = j
+	}
+	out
+}
+
+fun ValidatePattern(normPattern: String) -> Unit ! RouteError {
+	let rawSegs = SplitSegments(normPattern)
+	let n = rawSegs.Len()
+	var i: I64 = 0
+	for i < n {
+		let s = rawSegs[i]
+		if s.StartsWith("*") {
+			if i != n - 1 {
+				return .Err(RouteError.InvalidPattern(normPattern, "wildcard segment '" + s + "' must be the final segment"))
+			}
+		} else if s.StartsWith(":") {
+			if s.Len() <= 1 {
+				return .Err(RouteError.InvalidPattern(normPattern, "parameter segment ':' must have a non-empty name"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun BuildCanonicalStaticPath(segs: List[PatSeg]) -> String {
+	if segs.Len() == 0 {
+		return "/"
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < segs.Len() {
+		sb.AppendByte(b'/')
+		sb.Append(segs[i].text)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ParsePattern(normPattern: String) -> List[PatSeg] {
+	let rawSegs = SplitSegments(normPattern)
+	let segs: List[PatSeg] = List[PatSeg].WithCapacity(rawSegs.Len())
+	for s in rawSegs {
+		if s.StartsWith("*") {
+			let name = if s.Len() > 1 { s[1..s.Len()] } else { "*" }
+			segs.Push(PatSeg{ kind: SEG_WILDCARD; text: name })
+			break
+		} else if s.StartsWith(":") {
+			let name = s[1..s.Len()]
+			segs.Push(PatSeg{ kind: SEG_PARAM; text: name })
+		} else {
+			segs.Push(PatSeg{ kind: SEG_STATIC; text: PathUnescapeLossy(s) })
+		}
+	}
+	segs
+}
+
+fun ParseParamSlots(segs: List[PatSeg]) -> List[ParamSlot] {
+	let slots: List[ParamSlot] = List[ParamSlot].WithCapacity(segs.Len())
+	var i = 0
+	for i < segs.Len() {
+		let ps = segs[i]
+		if ps.kind == SEG_PARAM && ps.text != "" {
+			slots.Push(ParamSlot{ segIdx: i; name: ps.text })
+		}
+		i += 1
+	}
+	slots
+}

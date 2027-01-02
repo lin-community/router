@@ -159,6 +159,47 @@ fun NormalizeMethod(method: String) -> String {
 	m
 }
 
+/// Normalizes an HTTP method and resolves its fixed `MethodSlots` index (`0..=7`, or `-1` for custom verbs)
+/// in a single length-and-byte dispatch pass.
+@Inline
+fun NormalizeMethodAndSlot(method: String) -> struct(String, I64) {
+	let n = method.Len()
+	if n == 3 {
+		if method == "GET" {
+			return .("GET", 0)
+		}
+		if method == "PUT" {
+			return .("PUT", 2)
+		}
+	} else if n == 4 {
+		if method == "POST" {
+			return .("POST", 1)
+		}
+		if method == "HEAD" {
+			return .("HEAD", 5)
+		}
+	} else if n == 5 {
+		if method == "PATCH" {
+			return .("PATCH", 4)
+		}
+	} else if n == 6 {
+		if method == "DELETE" {
+			return .("DELETE", 3)
+		}
+	} else if n == 7 {
+		if method == "OPTIONS" {
+			return .("OPTIONS", 6)
+		}
+	} else if n == 1 && method.ByteAt(0) == b'*' {
+		return .("*", 7)
+	}
+	let m = AsciiUpper(TrimAsciiSpace(method))
+	if m == "ANY" {
+		return .("*", 7)
+	}
+	.(m, MethodSlotIndex(m))
+}
+
 /// Maps the 7 standard HTTP methods + wildcard `"*"` to fixed array slots `0..=7`, or `-1` for custom verbs.
 @NoGC
 fun MethodSlotIndex(method: String) -> I64 {
@@ -408,4 +449,89 @@ fun SplitPathAndQuery(rawTarget: String) -> struct(String, String) {
 		return .(rawTarget[0..endIdx], "")
 	}
 	.(rawTarget[0..qIdx], rawTarget[qIdx + 1..endIdx])
+}
+
+/// Single-pass split of `rawTarget` into `(path, rawQuery, isCanonicalStaticPath)`.
+/// Scans the path prefix once to locate `?`/`#` while simultaneously validating canonical
+/// slash/dot/escape invariants (avoiding a second full scan of `path` on every `Dispatch`).
+fun SplitPathQueryAndCanonical(rawTarget: String) -> struct(String, String, Bool) {
+	let n = rawTarget.Len()
+	if n == 0 {
+		return .("", "", false)
+	}
+	var qIdx: I64 = -1
+	var endIdx: I64 = n
+	var canonical = true
+	fixed (rawTarget) {
+		// SAFETY: `rawTarget` is pinned by `fixed`; `i`, `segStart`, and `pathEnd` stay strictly within `[0, n]`.
+		unsafe {
+			let sp = rawTarget.AsPtr()
+			let first = *sp
+			if first != b'/' {
+				canonical = false
+				var i: I64 = 0
+				for i < n {
+					let b = *(sp + i)
+					if b == b'#' {
+						endIdx = i
+						break
+					}
+					if b == b'?' && qIdx < 0 {
+						qIdx = i
+					}
+					i += 1
+				}
+			} else {
+				var segStart: I64 = 1
+				var i: I64 = 1
+				for i < n {
+					let b = *(sp + i)
+					if b == b'?' {
+						qIdx = i
+						var k = i + 1
+						for k < n {
+							if *(sp + k) == b'#' {
+								endIdx = k
+								break
+							}
+							k += 1
+						}
+						break
+					}
+					if b == b'#' {
+						endIdx = i
+						break
+					}
+					if canonical {
+						if b < 0x20u8 || b == 0x7Fu8 || b == b'%' || b == b'\\' {
+							canonical = false
+						} else if b == b'/' {
+							let segLen = i - segStart
+							if segLen == 0 || (segLen == 1 && *(sp + segStart) == b'.') ||
+									(segLen == 2 && *(sp + segStart) == b'.' && *(sp + segStart + 1) == b'.') {
+								canonical = false
+							}
+							segStart = i + 1
+						}
+					}
+					i += 1
+				}
+				let pathEnd = if qIdx >= 0 { qIdx } else { endIdx }
+				if canonical && pathEnd > 1 {
+					let lastLen = pathEnd - segStart
+					if lastLen == 0 || (lastLen == 1 && *(sp + segStart) == b'.') ||
+							(lastLen == 2 && *(sp + segStart) == b'.' && *(sp + segStart + 1) == b'.') {
+						canonical = false
+					}
+				}
+			}
+		}
+	}
+	if qIdx < 0 {
+		if endIdx == n {
+			return .(rawTarget, "", canonical)
+		}
+		return .(rawTarget[0..endIdx], "", canonical)
+	}
+	.(rawTarget[0..qIdx], rawTarget[qIdx + 1..endIdx], canonical)
 }

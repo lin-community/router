@@ -18,7 +18,7 @@
 
 ```toml
 [dependencies]
-"lin-community/router" = "0.1.11"
+"lin-community/router" = "0.2.1"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -26,6 +26,20 @@
 ```bash
 lin fetch
 ```
+
+## 性能基准
+
+使用 Lin `0.22.0`（`lin bench --opt speed --time 100ms --samples 3`，`aarch64-macos`）实测：
+
+| 基准项 | 中位数 | B/op | allocs/op |
+|---|---:|---:|---:|
+| `BenchRouterDispatchStaticRoute` | `496.2 ns` | `113 B` | `1` |
+| `BenchRouterDispatchLowercaseHeaders` | `479.7 ns` | `112 B` | `1` |
+| `BenchRouterDispatchParamRoute` | `941.3 ns` | `639 B` | `4` |
+| `BenchRouterDispatchMiddlewareChain` | `1.1 us` | `640 B` | `4` |
+| `BenchRouterDispatchStaticIndexed` | `1.6 us` | `1.2 KB` | `8` |
+| `BenchRouterDispatchNamedParam` | `1.7 us` | `1.3 KB` | `9` |
+| `BenchRouterDispatchLargeTable300UniquePaths` | `223.4 us` | `109.4 KB` | `745` |
 
 ## 使用示例
 

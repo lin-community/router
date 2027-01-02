@@ -34,15 +34,18 @@ fun ComposeChain(mws: List[Middleware], target: Handler) -> Handler {
 	chain
 }
 
+@Cold
 fun DefaultNotFound(ctx: Context) -> http.Response {
 	_ = ctx
 	http.Response.NotFound("404 Not Found")
 }
 
+@Cold
 fun BadRequestResponse() -> http.Response {
 	http.Response.New(400, "Bad Request", "400 Bad Request")
 }
 
+@Cold
 fun MethodNotAllowedResponse(allow: String) -> http.Response {
 	let resp = http.Response.New(405, "Method Not Allowed", "405 Method Not Allowed")
 	resp.headers.Set("Allow", allow)

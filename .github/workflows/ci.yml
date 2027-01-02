@@ -41,7 +41,18 @@ jobs:
         run: lin fmt --check
 
       - name: Type check
-        run: lin check --deny-warnings
+        run: lin check --deny-warnings --include-tests
 
       - name: Run tests
         run: lin test --no-cache
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed
+
+      - name: Run tests (race)
+        if: runner.os != 'Windows'
+        run: lin test --no-cache --race
+
+      - name: Run tests (ubsan)
+        if: runner.os != 'Windows'
+        run: lin test --no-cache --ubsan

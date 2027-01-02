@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src`
+## Module `router`
 Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
 - `pub struct Context { pub req: http.Request pub path: String pub rawQuery: String pub params: Map[String,String] /* private fields */ }` — Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
 - `pub fun Context.New(req: http.Request) -> Context` — Constructs a `Context` from an `http.Request`, splitting and normalizing `req.path`.
@@ -21,6 +21,8 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
 - `pub fun Context.Param(self, key: String) -> String` — Returns the extracted path parameter for `key`, or `""` if absent.
 - `pub fun Context.ParamOr(self, key: String, fallback: String) -> String` — Returns the extracted path parameter for `key`, or `fallback` if absent.
 - `pub fun Context.HasParam(self, key: String) -> Bool` — Returns `true` if path parameter `key` was captured by the matched route.
+- `pub fun Context.ParamInt64(self, key: String) -> Option[I64]` — Parses path parameter `key` as a strict base-10 signed 64-bit integer, returning `.None` if absent or invalid.
+- `pub fun Context.ParamInt64Or(self, key: String, fallback: I64) -> I64` — Parses path parameter `key` as a strict base-10 `I64`, returning `fallback` if absent or invalid.
 - `pub fun Context.Header(self, name: String) -> String` — Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `""` if absent.
 - `pub fun Context.HeaderOr(self, name: String, fallback: String) -> String` — Performs an ASCII case-insensitive lookup on `self.req.headers`, returning `fallback` if absent.
 - `pub fun Context.HasHeader(self, name: String) -> Bool` — Returns `true` if `self.req.headers` contains `name` (ASCII case-insensitive).
@@ -28,21 +30,43 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
 - `pub fun Context.QueryParamOr(self, key: String, fallback: String) -> String` — Looks up the first query parameter matching `key` from `self.rawQuery`, returning `fallback` if absent.
 - `pub fun Context.QueryAll(self, key: String) -> List[String]` — Returns all decoded values associated with `key` in `self.rawQuery`.
 - `pub fun Context.HasQuery(self, key: String) -> Bool` — Returns `true` if `key` appears in `self.rawQuery`.
-- `pub type Handler = Func(Context)->http.Response` — Route handler function receiving a `Context` and returning an `http.Response`.
-- `pub type Middleware = Func(Context,Handler)->http.Response` — Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
+- `pub fun Context.QueryInt64(self, key: String) -> Option[I64]` — Parses the first query value for `key` as a strict base-10 `I64`, returning `.None` if absent or invalid.
+- `pub fun Context.QueryInt64Or(self, key: String, fallback: I64) -> I64` — Parses the first query value for `key` as a strict base-10 `I64`, returning `fallback` if absent or invalid.
+- `pub fun Context.QueryBool(self, key: String) -> Option[Bool]` — Parses the first query value for `key` as a boolean (`1`/`true`/`t`/`yes`/`y`/`on` vs `0`/`false`/`f`/`no`/`n`/`off`), returning `.None` if absent or invalid.
+- `pub fun Context.QueryBoolOr(self, key: String, fallback: Bool) -> Bool` — Parses the first query value for `key` as a boolean, returning `fallback` if absent or invalid.
+- `pub fun Router.Dispatch(self, req: http.Request) -> http.Response` — Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
+- `pub alias Handler = Func(Context)->http.Response` — Route handler function receiving a `Context` and returning an `http.Response`.
+- `pub alias Middleware = Func(Context,Handler)->http.Response` — Composable HTTP middleware receiving the current `Context` and the downstream `Handler`.
 - `pub fun ApplyCorsHeaders(resp: http.Response, origin: String) -> http.Response` — Applies standard CORS response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`) onto `resp`.
 - `pub fun CorsResponse(origin: String) -> http.Response` — Creates a `204 No Content` CORS preflight response for `origin`.
 - `pub fun CorsMiddleware(origin: String) -> Middleware` — Returns a `Middleware` that handles CORS preflight `OPTIONS` requests and attaches CORS headers to all responses.
 - `pub fun StaticHeaders(headers: Map[String,String]) -> Middleware` — Returns a `Middleware` that sets static key-value headers on every downstream response.
 - `pub fun RecoverMiddleware() -> Middleware` — Returns a `Middleware` that recovers from downstream panics and converts them into `500 Internal Server Error` responses.
+- `pub enum RouteErrorKind { InvalidPattern Conflict }` — Kind of route registration error returned by fallible `TryHandle`/`TryGet`/etc. methods.
+- `pub fun RouteErrorKind.Eq(self, other: RouteErrorKind) -> Bool`
+- `pub fun RouteErrorKind.ToString(self) -> String`
+- `pub struct RouteError { pub kind: RouteErrorKind pub pattern: String pub message: String }` — Error reported when registering an invalid or conflicting route pattern.
+- `pub fun RouteError.InvalidPattern(pattern: String, message: String) -> RouteError` — Constructs an `.InvalidPattern` route error.
+- `pub fun RouteError.Conflict(pattern: String, message: String) -> RouteError` — Constructs a `.Conflict` route error (for example, ambiguous `:param` names at the same depth).
+- `pub fun RouteError.ToString(self) -> String`
 - `pub fun CleanPath(rawPath: String) -> String` — Normalizes a URL path by ensuring a leading `'/'`, collapsing repeated slashes, resolving `.` and `..` segments, and trimming trailing slashes (except root `"/"`).
 - `pub struct Router { /* private fields */ }` — HTTP request router supporting static, `:param`, and `*wildcard` patterns, middleware chains, route groups, and sub-router mounting.
 - `pub fun Router.New() -> Router` — Creates an empty `Router` with the default `404 Not Found` handler.
 - `pub fun Router.Use(var self, mw: Middleware)` — Appends a middleware to this router (or to this `WithPrefix` / `WithMiddleware` group scope).
 - `pub fun Router.WithPrefix(self, prefix: String) -> Router` — Returns a scoped `Router` view sharing this router's route table under `prefix`, isolating group middlewares.
 - `pub fun Router.WithMiddleware(self, mw: Middleware) -> Router` — Returns a scoped `Router` view sharing this router's route table with `mw` appended to its group middleware chain.
+- `pub fun Router.TryMount(var self, prefix: String, sub: Router) -> Result[Unit,RouteError]` — Mounts all routes and middlewares from `sub` under `prefix` on this router, returning an error on pattern conflict.
 - `pub fun Router.Mount(var self, prefix: String, sub: Router)` — Mounts all routes and middlewares from `sub` under `prefix` on this router.
 - `pub fun Router.SetNotFound(var self, handler: Func(Context)->http.Response)` — Replaces the fallback `404 Not Found` handler invoked when no route matches the request path.
+- `pub fun Router.TryHandle(var self, method: String, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers `handler` for `method` and `pattern`, returning `.Err(RouteError)` on invalid pattern or parameter conflict.
+- `pub fun Router.TryGet(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a `GET` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryPost(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a `POST` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryPut(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a `PUT` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryDelete(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a `DELETE` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryPatch(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a `PATCH` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryHead(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers an explicit `HEAD` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryOptions(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers an `OPTIONS` route handler, returning an error on invalid pattern or parameter conflict.
+- `pub fun Router.TryAny(var self, pattern: String, handler: Func(Context)->http.Response) -> Result[Unit,RouteError]` — Registers a catch-all method handler, returning an error on invalid pattern or parameter conflict.
 - `pub fun Router.Handle(var self, method: String, pattern: String, handler: Func(Context)->http.Response)` — Registers `handler` for `method` and `pattern`. Use `"*"` or `Any` to match all HTTP methods.
 - `pub fun Router.Get(var self, pattern: String, handler: Func(Context)->http.Response)` — Registers a `GET` route handler.
 - `pub fun Router.Post(var self, pattern: String, handler: Func(Context)->http.Response)` — Registers a `POST` route handler.
@@ -53,13 +77,15 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http`.
 - `pub fun Router.Options(var self, pattern: String, handler: Func(Context)->http.Response)` — Registers an `OPTIONS` route handler.
 - `pub fun Router.Any(var self, pattern: String, handler: Func(Context)->http.Response)` — Registers a catch-all method handler matching any HTTP verb on `pattern`.
 - `pub fun Router.RouteCount(self) -> I64` — Returns the number of registered routes in this router.
-- `pub fun Router.Dispatch(self, req: http.Request) -> http.Response` — Dispatches `req` in-memory through middlewares and routes, returning the resulting `http.Response`.
-- `pub fun Router.Bind(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Result[Server,http.HttpError]` — Binds a std.http v2 server on `addr` with `opts`, returning a router-aware server handle.
-- `pub fun Router.ServeOne(self, addr: net.SocketAddr, opts: http.ServerOptions) -> Result[Unit,http.HttpError]` — Binds on `addr` and accepts/dispatches a single HTTP/1.1 connection, closing the listener on return.
+- `pub fun Router.Bind(self, addr: net.SocketAddr, opts: http.ServerConfig) -> Result[Server,http.HttpError]` — Binds a std.http v2 server on `addr` with `opts`, returning a router-aware server handle.
+- `pub fun Router.ServeOne(self, addr: net.SocketAddr, opts: http.ServerConfig) -> Result[Unit,http.HttpError]` — Binds on `addr` and accepts/dispatches a single HTTP/1.1 connection, closing the listener on return.
 - `pub fun Router.Serve(self, host: String, port: I64) -> Result[Unit,http.HttpError]` — Starts a concurrent HTTP/1.1 server on `host:port` dispatching incoming requests through this `Router`.
+- `pub fun Router.ServeGraceful(self, host: String, port: I64) -> Result[Unit,http.HttpError]` — Starts a concurrent HTTP/1.1 server on `host:port` and shuts down cleanly on OS `SIGINT`/`SIGTERM`
 - `pub struct Server { /* private fields */ }` — Bound `std.http` v2 server that dispatches every incoming request through its owning `Router`.
 - `pub fun Server.LocalAddr(self) -> net.SocketAddr` — Returns the bound local address (useful for ephemeral `:0` ports).
 - `pub fun Server.ServeOne(self) -> Result[Unit,http.HttpError]` — Accepts and dispatches a single HTTP/1.1 connection (including Keep-Alive requests on it).
 - `pub fun Server.Serve(self) -> Result[Unit,http.HttpError]` — Accepts connections in a loop, dispatching each through the router on a spawned task.
+- `pub fun Server.ServeGraceful(self) -> Result[Unit,http.HttpError]` — Serves connections until OS `SIGINT`/`SIGTERM` arrives (via `std.os.ShutdownSignal()`),
+- `pub fun Server.ServeUntil(self, stop: Channel[Bool]) -> Result[Unit,http.HttpError]` — Serves connections until `stop` receives a message or is closed, then closes the listener cleanly.
 - `pub fun Server.Close(var self)` — Closes the underlying listener (idempotent).
 

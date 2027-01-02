@@ -196,19 +196,12 @@ fun ParseQueryBoolValue(raw: String) -> ?Bool {
 	}
 }
 
-struct QueryCache {
-	raw: String
-	values: Map[String, List[String]]
-}
-
 /// Request routing context containing the original `http.Request`, normalized path, raw query string, and extracted path parameters.
 pub struct Context {
 	pub req: http.Request
 	pub path: String
 	pub rawQuery: String
 	pub params: Map[String, String]
-	lowerHeaders: ?Map[String, String] = .None
-	queryCache: ?List[QueryCache] = .None
 	internalAllow: String = ""
 }
 
