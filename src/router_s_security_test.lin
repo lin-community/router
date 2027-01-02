@@ -1,0 +1,377 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.testing
+
+fun SecMakeReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun SecMakeBytesPath(bytes: List[U8]) -> String {
+	String.FromBytes(bytes.AsSlice())
+}
+
+fun SecRepeatAscii(ch: U8, count: I64) -> String {
+	let buf: List[U8] = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		buf.Push(ch)
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+@Test
+fun TestSecPathTraversalNullBytesBackslashAndMalformedEscapes(t: ^testing.Test) {
+	var r = Router.New()
+	let handlerHits: List[I64] = []
+	r.Use((ctx: Context, next: Handler) => {
+		handlerHits.Push(1)
+		next(ctx)
+	})
+	r.Get("/", (_ctx: Context) => http.Response.Ok("root"))
+	r.Get("/public/:name", (ctx: Context) => http.Response.Ok("pub:" + ctx.Param("name")))
+	r.Get("/files/*filepath", (ctx: Context) => http.Response.Ok("file:" + ctx.Param("filepath")))
+	r.Get("/etc/passwd", (_ctx: Context) => http.Response.Ok("etc-passwd"))
+
+	// Raw dot-dot traversal clamps at root and never escapes above "/".
+	t.Equal(CleanPath(".."), "/")
+	t.Equal(CleanPath("/.."), "/")
+	t.Equal(CleanPath("/../../../../"), "/")
+	t.Equal(CleanPath("/a/b/../../../../public/ok"), "/public/ok")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/../../../../")).body, "root")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/a/b/../../../../public/safe")).body, "pub:safe")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "..")).body, "root")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "")).body, "root")
+
+	// Double-encoded dot-dot decodes only once to literal "%2e%2e", never to "..".
+	let dbl = r.Dispatch(SecMakeReq("GET", "/public/%252e%252e"))
+	t.Equal(dbl.status, 200)
+	t.Equal(dbl.body, "pub:%2e%2e")
+
+	handlerHits.Clear()
+
+	// Percent-encoded traversal, slashes, backslashes, control chars, and malformed escapes -> 400.
+	let badStrings: List[String] = [
+		"%2e%2e", "/%2e", "/%2E", "/%2e%2e", "/%2E%2E", "/files/%2e%2e/etc/passwd",
+		"/files/%2E%2E/etc/passwd", "/files/.%2e/secret", "/files/%2e./secret",
+		"/files/.%2E/secret", "/files/%2E./secret", "//files///%2e%2e/../ok",
+		"/files/a/../%2e%2e/ok", "/files/%2e%2e%2fetc%2fpasswd", "/files/..%2fetc",
+		"/files/..%2Fetc", "/files/..%5cetc", "/files/..%5Cetc", "/files/a\\b", #"\etc\passwd"#,
+		"/public/foo%00bar", "/public/%00", "/public/a%01b", "/public/a%0ab", "/public/a%0db",
+		"/public/a%1fb", "/public/a%7fb", "/public/%", "/public/%2", "/public/%a", "/public/%ZZ",
+		"/public/%2g", "/public/%g2", "/public/%%20", "/public/x%2e%2e/..%00",
+	]
+	for p in badStrings {
+		let resp = r.Dispatch(SecMakeReq("GET", p))
+		t.Equal(resp.status, 400)
+		let headResp = r.Dispatch(SecMakeReq("HEAD", p))
+		t.Equal(headResp.status, 400)
+		t.Equal(headResp.body, "")
+	}
+
+	// Literal raw NUL (0x00), control bytes (0x01, 0x0a, 0x0d, 0x1f), and DEL (0x7f) -> 400.
+	let ctlBytes: List[U8] = [0x00u8, 0x01u8, 0x09u8, 0x0au8, 0x0du8, 0x1fu8, 0x7fu8]
+	for cb in ctlBytes {
+		// Inside canonical-looking prefix: "/public/a<ctl>b"
+		let p1 = SecMakeBytesPath([b'/', b'p', b'u', b'b', b'l', b'i', b'c', b'/', b'a', cb, b'b'])
+		t.Equal(r.Dispatch(SecMakeReq("GET", p1)).status, 400)
+		// Leading raw control byte without leading slash.
+		let p2 = SecMakeBytesPath([cb, b'p', b'u', b'b'])
+		t.Equal(r.Dispatch(SecMakeReq("GET", p2)).status, 400)
+		// Preceded by non-canonical double slash and followed by "..".
+		let p3 = SecMakeBytesPath([b'/', b'/', b'a', b'/', b'x', cb, b'/', b'.', b'.', b'/', b'y'])
+		t.Equal(r.Dispatch(SecMakeReq("GET", p3)).status, 400)
+	}
+
+	// None of the 400 Bad Request inputs may invoke middlewares or route handlers.
+	t.Equal(handlerHits.Len(), 0)
+
+	// Overlong paths (16 KiB single param, 16 KiB non-canonical path, 16 KiB bad path).
+	let longVal = SecRepeatAscii(b'a', 16384)
+	let okLong = r.Dispatch(SecMakeReq("GET", "/public/" + longVal))
+	t.Equal(okLong.status, 200)
+	t.Equal(okLong.body, "pub:" + longVal)
+
+	let okLongNonCanon = r.Dispatch(SecMakeReq("GET", "//public//./" + longVal + "/"))
+	t.Equal(okLongNonCanon.status, 200)
+	t.Equal(okLongNonCanon.body, "pub:" + longVal)
+
+	let badLong = r.Dispatch(SecMakeReq("GET", "/public/" + longVal + "%00"))
+	t.Equal(badLong.status, 400)
+}
+
+@Test
+fun TestSecRouteConflictAmbiguityAndMethodMismatch405Vs404(t: ^testing.Test) {
+	var r = Router.New()
+	t.AssertOk(r.TryGet("/dup/static", (_ctx: Context) => http.Response.Ok("static-v1")))
+	t.AssertOk(r.TryGet("/dup/:id", (ctx: Context) => http.Response.Ok("param-v1:" + ctx.Param("id"))))
+	t.AssertOk(r.TryGet("/dup/*rest", (ctx: Context) => http.Response.Ok("wild-v1:" + ctx.Param("rest"))))
+	t.Equal(r.RouteCount(), 3)
+
+	// Prime pathCache before upserts.
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/static")).body, "static-v1")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/42")).body, "param-v1:42")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/a/b")).body, "wild-v1:a/b")
+
+	// Duplicate exact static/param/wildcard upserts cleanly without growing RouteCount or stale cache.
+	t.AssertOk(r.TryGet("/dup/static", (_ctx: Context) => http.Response.Ok("static-v2")))
+	t.AssertOk(r.TryGet("/dup/:id", (ctx: Context) => http.Response.Ok("param-v2:" + ctx.Param("id"))))
+	t.AssertOk(r.TryGet("/dup/*rest", (ctx: Context) => http.Response.Ok("wild-v2:" + ctx.Param("rest"))))
+	t.Equal(r.RouteCount(), 3)
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/static")).body, "static-v2")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/42")).body, "param-v2:42")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/dup/a/b")).body, "wild-v2:a/b")
+
+	// Same-method param name collision and wildcard name collision -> Conflict.
+	t.AssertOk(r.TryGet("/orgs/:orgId/repos", (ctx: Context) => http.Response.Ok("repos:" + ctx.Param("orgId"))))
+	match r.TryGet("/orgs/:tenantId/teams", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected param collision conflict")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+	match r.TryGet("/dup/*other", (_ctx: Context) => http.Response.Ok("bad")) {
+		.Ok(_) => t.Fail("expected wildcard collision conflict")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+
+	// Invalid patterns -> InvalidPattern.
+	let invalidPats: List[String] = ["/users/:", "/a/:/b", "/files/*a/tail", "/files/*/more/:id"]
+	for pat in invalidPats {
+		match r.TryGet(pat, (_ctx: Context) => http.Response.Ok("bad")) {
+			.Ok(_) => t.Fail("expected InvalidPattern for " + pat)
+			.Err(e) => t.Equal(e.kind, RouteErrorKind.InvalidPattern)
+		}
+	}
+
+	// Sub-router TryMount rejects conflicting param and invalid patterns.
+	var badSub = Router.New()
+	badSub.Get("/:conflictOrg/members", (_ctx: Context) => http.Response.Ok("bad"))
+	match r.TryMount("/orgs", badSub) {
+		.Ok(_) => t.Fail("expected TryMount Conflict")
+		.Err(e) => t.Equal(e.kind, RouteErrorKind.Conflict)
+	}
+
+	// Cross-method routes with different param names and mixed static/param branches.
+	t.AssertOk(r.TryGet("/mix/:id", (ctx: Context) => http.Response.Ok("get-id:" + ctx.Param("id"))))
+	t.AssertOk(r.TryPost("/mix/:uid", (ctx: Context) => http.Response.Ok("post-uid:" + ctx.Param("uid"))))
+	t.AssertOk(r.TryPut("/mix/special", (_ctx: Context) => http.Response.Ok("put-special")))
+	t.AssertOk(r.TryHandle("LOCK", "/mix/special", (_ctx: Context) => http.Response.Ok("lock-special")))
+	t.AssertOk(r.TryPost("/post-only", (_ctx: Context) => http.Response.Ok("posted")))
+
+	// GET /mix/special backtracks from static branch (PUT/LOCK) to param branch (GET :id).
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/mix/special")).body, "get-id:special")
+	t.Equal(r.Dispatch(SecMakeReq("POST", "/mix/special")).body, "post-uid:special")
+	t.Equal(r.Dispatch(SecMakeReq("PUT", "/mix/special")).body, "put-special")
+	t.Equal(r.Dispatch(SecMakeReq("  lock  ", "/mix/special")).body, "lock-special")
+
+	// Method mismatch -> 405 with sorted Allow spanning both static and param branches.
+	let r405Mix = r.Dispatch(SecMakeReq("DELETE", "/mix/special"))
+	t.Equal(r405Mix.status, 405)
+	t.Equal(r405Mix.headers.GetOr("Allow", ""), "GET, LOCK, POST, PUT")
+
+	let r405Param = r.Dispatch(SecMakeReq("PATCH", "/mix/other"))
+	t.Equal(r405Param.status, 405)
+	t.Equal(r405Param.headers.GetOr("Allow", ""), "GET, POST")
+
+	// HEAD on POST-only route must return 405 (NOT fallback to 404 or 200) with empty body.
+	let head405 = r.Dispatch(SecMakeReq("HEAD", "/post-only"))
+	t.Equal(head405.status, 405)
+	t.Equal(head405.headers.GetOr("Allow", ""), "POST")
+	t.Equal(head405.body, "")
+
+	// Unknown path -> 404 (not 405).
+	let r404 = r.Dispatch(SecMakeReq("DELETE", "/does/not/exist"))
+	t.Equal(r404.status, 404)
+	t.Equal(r404.headers.GetOr("Allow", ""), "")
+}
+
+@Test
+fun TestSecDeepNestingParamFuzzUtf8AndEmptySegments(t: ^testing.Test) {
+	var r = Router.New()
+
+	// 1. Deeply nested 64-segment route (forces >32 stackStarts overflow into scratchStarts/Ends).
+	let pat64 = StringBuilder.New()
+	let req64 = StringBuilder.New()
+	let req64NonCanon = StringBuilder.New()
+	var i: I64 = 0
+	for i < 62 {
+		pat64.Append("/n")
+		pat64.AppendI64(i)
+		req64.Append("/n")
+		req64.AppendI64(i)
+		if i % 10 == 0 {
+			req64NonCanon.Append("//./n")
+		} else {
+			req64NonCanon.Append("/n")
+		}
+		req64NonCanon.AppendI64(i)
+		i += 1
+	}
+	pat64.Append("/:tailA/:tailB")
+	req64.Append("/alpha/beta")
+	req64NonCanon.Append("/alpha/x/../%E4%B8%AD%E6%96%87/")
+	r.Get(pat64.Build(), (ctx: Context) => http.Response.Ok(ctx.Param("tailA") + "|" + ctx.Param("tailB")))
+
+	let deepCanon = r.Dispatch(SecMakeReq("GET", req64.Build()))
+	t.Equal(deepCanon.status, 200)
+	t.Equal(deepCanon.body, "alpha|beta")
+
+	let deepNonCanon = r.Dispatch(SecMakeReq("GET", req64NonCanon.Build()))
+	t.Equal(deepNonCanon.status, 200)
+	t.Equal(deepNonCanon.body, "alpha|中文")
+
+	// 2. Huge param count (12 named params + wildcard = 13 total params, exercises paramPairs List path).
+	r.Get("/p/:p0/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10/:p11/*rest", (ctx: Context) => {
+		let sb = StringBuilder.New()
+		var k: I64 = 0
+		for k < 12 {
+			if k > 0 {
+				sb.Append(",")
+			}
+			sb.Append(ctx.Param("p" + k.ToString()))
+			k += 1
+		}
+		sb.Append("|")
+		sb.Append(ctx.Param("rest"))
+		http.Response.Ok(sb.Build())
+	})
+	let manyResp = r.Dispatch(SecMakeReq("GET", "/p/v0/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/dir/sub/file.txt?k=1#frag"))
+	t.Equal(manyResp.status, 200)
+	t.Equal(manyResp.body, "v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11|dir/sub/file.txt")
+
+	// 3. UTF-8, emoji, reserved ASCII, plus-sign distinction (path vs query), and fragment stripping.
+	r.Get("/u/:slug", (ctx: Context) => {
+		http.Response.Ok(ctx.Param("slug") + "::" + ctx.QueryParam("q"))
+	})
+	let utf8Resp = r.Dispatch(SecMakeReq("GET", "/u/%E6%9E%97-%F0%9F%9A%80-a%2Bb%3Ac%40d%20e?q=x+y%2Bz#ignored"))
+	t.Equal(utf8Resp.status, 200)
+	t.Equal(utf8Resp.body, "林-🚀-a+b:c@d e::x y+z")
+
+	// 4. Huge 8 KiB param value with percent-encoded prefix and suffix.
+	let bigBody = SecRepeatAscii(b'z', 8192)
+	let bigResp = r.Dispatch(SecMakeReq("GET", "/u/%20" + bigBody + "%20"))
+	t.Equal(bigResp.status, 200)
+	t.Equal(bigResp.body, " " + bigBody + " ::")
+
+	// 5. Empty segments and trailing slashes across static, param, and wildcard routes.
+	r.Get("/assets/*fp", (ctx: Context) => http.Response.Ok("asset:" + ctx.Param("fp")))
+	r.Get("/items/list", (_ctx: Context) => http.Response.Ok("list"))
+	t.Equal(r.Dispatch(SecMakeReq("GET", "///items///list///")).body, "list")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/assets/")).body, "asset:")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "///assets///")).body, "asset:")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/assets//a///b/")).body, "asset:a/b")
+
+	// 6. Malformed query edge cases (+ in query decodes to space; %2B decodes to literal '+').
+	let qCtx = Context.New(SecMakeReq("GET", "/items/list?&&=&=orphan&k=v1&k=&k=v2&bad=%2&num=%2B42&spnum=+42"))
+	t.Equal(qCtx.QueryParam("k"), "v1")
+	let ks = qCtx.QueryAll("k")
+	t.Equal(ks.Len(), 3)
+	t.Equal(ks[0], "v1")
+	t.Equal(ks[1], "")
+	t.Equal(ks[2], "v2")
+	t.Equal(qCtx.QueryParam("bad"), "%2")
+	t.Equal(qCtx.QueryInt64("num") ?? 0, 42)
+	t.Assert(qCtx.QueryInt64("spnum") == .None)
+}
+
+@Test
+fun TestSecConcurrentDispatchRaceAndUbsanStress(t: ^testing.Test) {
+	var r = Router.New()
+	r.Use(RecoverMiddleware())
+	r.Use(StaticHeaders(["X-Sec": "ok"]))
+	r.Get("/static/ping", (_ctx: Context) => http.Response.Ok("pong"))
+	r.Get("/users/:id", (ctx: Context) => http.Response.Ok("u:" + ctx.Param("id") + ":" + ctx.QueryParam("q")))
+	r.Get(
+		"/orgs/:org/teams/:team/members/:uid",
+		(ctx: Context) => http.Response.Ok(ctx.Param("org") + "/" + ctx.Param("team") + "/" + ctx.Param("uid")),
+	)
+	r.Get("/files/*fp", (ctx: Context) => http.Response.Ok("f:" + ctx.Param("fp")))
+	r.Post("/submit/:kind", (ctx: Context) => http.Response.Ok("sub:" + ctx.Param("kind") + ":" + ctx.req.body))
+
+	// Deep 36-segment route to exercise scratchStarts/scratchEnds overflow concurrently!
+	let deepPat = StringBuilder.New()
+	let deepPrefix = StringBuilder.New()
+	var d: I64 = 0
+	for d < 35 {
+		deepPat.Append("/d")
+		deepPat.AppendI64(d)
+		deepPrefix.Append("/d")
+		deepPrefix.AppendI64(d)
+		d += 1
+	}
+	deepPat.Append("/:leaf")
+	let deepBase = deepPrefix.Build()
+	r.Get(deepPat.Build(), (ctx: Context) => http.Response.Ok("deep:" + ctx.Param("leaf")))
+
+	let nulPath = SecMakeBytesPath([b'/', b'u', b's', b'e', b'r', b's', b'/', b'a', 0x00u8, b'b'])
+	let workers: I64 = 6
+	let iters: I64 = 160
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		w += 1
+		tasks.Push(spawn {
+			var i: I64 = 0
+			for i < iters {
+				let id = (wid * 10000 + i).ToString()
+				let r1 = r.Dispatch(SecMakeReq("GET", "/static/ping"))
+				if r1.status != 200 || r1.body != "pong" || r1.headers.GetOr("X-Sec", "") != "ok" {
+					panic ("static mismatch: " + r1.body)
+				}
+				let r2 = r.Dispatch(SecMakeReq("GET", "/users/" + id + "?q=v" + id))
+				if r2.status != 200 || r2.body != "u:" + id + ":v" + id {
+					panic ("param1 mismatch: " + r2.body)
+				}
+				let r3 = r.Dispatch(SecMakeReq("GET", "/orgs/o" + wid.ToString() + "/teams/t" + i.ToString() + "/members/m" + id))
+				let exp3 = "o" + wid.ToString() + "/t" + i.ToString() + "/m" + id
+				if r3.status != 200 || r3.body != exp3 {
+					panic ("param3 mismatch: " + r3.body + " != " + exp3)
+				}
+				let r4 = r.Dispatch(SecMakeReq("GET", "/files/dir%20" + wid.ToString() + "/f" + id + ".txt"))
+				let exp4 = "f:dir " + wid.ToString() + "/f" + id + ".txt"
+				if r4.status != 200 || r4.body != exp4 {
+					panic ("wild mismatch: " + r4.body + " != " + exp4)
+				}
+				let r5 = r.Dispatch(SecMakeReq("GET", deepBase + "/leaf-" + id))
+				if r5.status != 200 || r5.body != "deep:leaf-" + id {
+					panic ("deep mismatch: " + r5.body)
+				}
+				let r405 = r.Dispatch(SecMakeReq("DELETE", "/submit/k" + id))
+				if r405.status != 405 || r405.headers.GetOr("Allow", "") != "POST" {
+					panic ("405 mismatch: " + r405.status.ToString())
+				}
+				let r404 = r.Dispatch(SecMakeReq("GET", "/missing/" + id))
+				if r404.status != 404 {
+					panic ("404 mismatch: " + r404.status.ToString())
+				}
+				let rHead = r.Dispatch(SecMakeReq("HEAD", "/users/" + id + "?q=h"))
+				if rHead.status != 200 || rHead.body != "" {
+					panic "HEAD mismatch"
+				}
+				// Fault-injection probes under concurrency.
+				if i % 4 == 0 {
+					let b1 = r.Dispatch(SecMakeReq("GET", "/files/%2e%2e/secret"))
+					let b2 = r.Dispatch(SecMakeReq("GET", "/users/bad%ZZ"))
+					let b3 = r.Dispatch(SecMakeReq("GET", nulPath))
+					let b4 = r.Dispatch(SecMakeReq("GET", "/files/a\\b"))
+					if b1.status != 400 || b2.status != 400 || b3.status != 400 || b4.status != 400 {
+						panic "expected 400 on concurrent fault probes"
+					}
+				}
+				i += 1
+			}
+			0
+		})
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	t.Assert(r.pathCache.Len() <= MAX_PATH_CACHE, "pathCache exceeded cap after concurrent stress")
+	t.Equal(r.Dispatch(SecMakeReq("GET", "/static/ping")).body, "pong")
+}

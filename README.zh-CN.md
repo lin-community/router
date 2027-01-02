@@ -18,7 +18,7 @@
 
 ```toml
 [dependencies]
-"lin-community/router" = "0.2.1"
+"lin-community/router" = "0.2.2"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -33,13 +33,22 @@ lin fetch
 
 | 基准项 | 中位数 | B/op | allocs/op |
 |---|---:|---:|---:|
-| `BenchRouterDispatchStaticRoute` | `496.2 ns` | `113 B` | `1` |
-| `BenchRouterDispatchLowercaseHeaders` | `479.7 ns` | `112 B` | `1` |
-| `BenchRouterDispatchParamRoute` | `941.3 ns` | `639 B` | `4` |
-| `BenchRouterDispatchMiddlewareChain` | `1.1 us` | `640 B` | `4` |
-| `BenchRouterDispatchStaticIndexed` | `1.6 us` | `1.2 KB` | `8` |
+| `BenchRouterDispatchStaticRoute` | `479.0 ns` | `112 B` | `1` |
+| `BenchRouterDispatchLowercaseHeaders` | `470.1 ns` | `112 B` | `1` |
+| `BenchRouterDispatchParamRoute` | `931.1 ns` | `642 B` | `4` |
+| `BenchRouterDispatchMiddlewareChain` | `1.1 us` | `641 B` | `4` |
+| `BenchRouterDispatchStaticIndexed` | `1.5 us` | `1.2 KB` | `8` |
 | `BenchRouterDispatchNamedParam` | `1.7 us` | `1.3 KB` | `9` |
-| `BenchRouterDispatchLargeTable300UniquePaths` | `223.4 us` | `109.4 KB` | `745` |
+| `BenchRouterDispatchLargeTable300UniquePaths` | `215.0 us` | `110.7 KB` | `754` |
+
+### 并发压力与故障注入验证（`0.2.2`）
+
+通过独立 `62.02 s` 并发压测与故障注入工具实测（`lin 0.22.0 --opt speed`，`aarch64-macos`，`6` 协程共享单个 `Router`，覆盖静态、参数、通配、3 参数、49 段深层路径与 panic 恢复路由）：
+
+- **吞吐量**：`3,609,311` 次分发（`58,195 ops/s`，路径字节吞吐 `1.44 MiB/s`）
+- **延迟（`1/16` 采样，共 `223,616` 样本）**：`p50 5.01 us`，`p95 30.10 us`，`p99 770.00 us`
+- **内存峰值**：`28.86 MiB` 峰值 RSS（`27.48 MiB` peak memory footprint）
+- **故障注入**：`3,495` 轮 / `31,455` 次注入（`%2e%2e` 穿越、`..%2f`、原始 NUL、反斜杠、非法 `%ZZ`、49 段超深路径、非法方法 `405`、4 KiB 超长参数、handler panic 恢复 `500`）——`0` 次未预期错误或崩溃（注：未在 macOS 宿主机运行 24 小时 `x86_64-linux` 浸泡测试）
 
 ## 使用示例
 

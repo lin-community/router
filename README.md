@@ -16,7 +16,7 @@ Lightweight, zero-dependency HTTP router and middleware chain for `std.http` in 
 
 ```toml
 [dependencies]
-"lin-community/router" = "0.2.1"
+"lin-community/router" = "0.2.2"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -31,13 +31,22 @@ Measured with Lin `0.22.0` (`lin bench --opt speed --time 100ms --samples 3`, `a
 
 | Benchmark | Median | B/op | allocs/op |
 |---|---:|---:|---:|
-| `BenchRouterDispatchStaticRoute` | `496.2 ns` | `113 B` | `1` |
-| `BenchRouterDispatchLowercaseHeaders` | `479.7 ns` | `112 B` | `1` |
-| `BenchRouterDispatchParamRoute` | `941.3 ns` | `639 B` | `4` |
-| `BenchRouterDispatchMiddlewareChain` | `1.1 us` | `640 B` | `4` |
-| `BenchRouterDispatchStaticIndexed` | `1.6 us` | `1.2 KB` | `8` |
+| `BenchRouterDispatchStaticRoute` | `479.0 ns` | `112 B` | `1` |
+| `BenchRouterDispatchLowercaseHeaders` | `470.1 ns` | `112 B` | `1` |
+| `BenchRouterDispatchParamRoute` | `931.1 ns` | `642 B` | `4` |
+| `BenchRouterDispatchMiddlewareChain` | `1.1 us` | `641 B` | `4` |
+| `BenchRouterDispatchStaticIndexed` | `1.5 us` | `1.2 KB` | `8` |
 | `BenchRouterDispatchNamedParam` | `1.7 us` | `1.3 KB` | `9` |
-| `BenchRouterDispatchLargeTable300UniquePaths` | `223.4 us` | `109.4 KB` | `745` |
+| `BenchRouterDispatchLargeTable300UniquePaths` | `215.0 us` | `110.7 KB` | `754` |
+
+### Stress & Fault-Injection Verification (`0.2.2`)
+
+Verified with a standalone `62.02 s` concurrent stress & fault-injection run (`lin 0.22.0 --opt speed`, `aarch64-macos`, `6` concurrent worker coroutines sharing one `Router` across static, parameterized, wildcard, 3-param, 49-segment deep, and panic-recovery routes):
+
+- **Throughput**: `3,609,311` requests (`58,195 ops/s`, `1.44 MiB/s` path bytes matched)
+- **Latency (`1/16` sampled, `223,616` samples)**: `p50 5.01 us`, `p95 30.10 us`, `p99 770.00 us`
+- **Memory**: `28.86 MiB` peak RSS (`27.48 MiB` peak footprint)
+- **Fault Injection**: `3,495` waves / `31,455` probes (`%2e%2e` traversal, `..%2f`, raw NUL, backslash, malformed `%ZZ`, 49-segment overflow, invalid verb `405`, 4 KiB param fuzz, panic recovery `500`) — `0` unexpected errors or panics (note: 24h `x86_64-linux` soak was not run on macOS)
 
 ## Usage
 
